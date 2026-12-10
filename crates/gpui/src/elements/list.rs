@@ -10,12 +10,15 @@
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
     Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollEvent, Size, Style, StyleRefinement, Styled, Window, point, px,
-    size,
+    Overflow, Pixels, Point, ScrollEvent, ScrollSource, Size, Style, StyleRefinement, Styled,
+    Window, point, px, size,
 };
+use gpui_scheduler::Instant;
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
 use sum_tree::{Bias, SumTree};
+
+use super::scroll_physics::{SmoothScrollState, drive_smooth_scroll};
 
 type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static;
 
@@ -75,6 +78,9 @@ struct StateInner {
     /// gave the items. Rows spliced in later and rows a width change forgets get it again,
     /// until a new hint replaces it or a reset without a height clears it.
     item_height_hint: Option<Pixels>,
+    smooth_scroll: Rc<RefCell<SmoothScrollState>>,
+    /// The smooth-scroll position already applied to the scroll anchor.
+    smooth_scroll_applied: Point<Pixels>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -325,6 +331,8 @@ impl ListState {
             item_measurement_ready: None,
             follow_state: FollowState::default(),
             item_height_hint: None,
+            smooth_scroll: Rc::default(),
+            smooth_scroll_applied: Point::default(),
         })))
     }
 
@@ -386,6 +394,7 @@ impl ListState {
         let mut state = self.0.borrow_mut();
         state.reset = true;
         state.measuring_behavior.reset();
+        state.cancel_smooth_scroll();
         state.set_scroll_anchor(None);
         state.scrollbar_drag_start_height = None;
         state.item_height_hint = size_hint.map(|hint| hint.height);
@@ -551,6 +560,7 @@ impl ListState {
 
         let current_offset = self.logical_scroll_top();
         let state = &mut *self.0.borrow_mut();
+        state.cancel_smooth_scroll();
 
         if distance < px(0.) {
             state.follow_state.stop_following();
@@ -583,6 +593,7 @@ impl ListState {
     /// growing (e.g. during streaming).
     pub fn scroll_to_end(&self) {
         let state = &mut *self.0.borrow_mut();
+        state.cancel_smooth_scroll();
         let item_count = state.items.summary().count;
         state.set_scroll_anchor(Some(ListOffset {
             item_ix: item_count,
@@ -605,6 +616,7 @@ impl ListState {
                 state.follow_state = FollowState::Normal;
             }
             FollowMode::Tail => {
+                state.cancel_smooth_scroll();
                 state.follow_state = FollowState::Tail { is_following: true };
                 if matches!(mode, FollowMode::Tail) {
                     let item_count = state.items.summary().count;
@@ -660,6 +672,7 @@ impl ListState {
     /// Scrolls until the item is fully visible, pausing tail-following away from the end.
     pub fn scroll_to_reveal_item(&self, ix: usize) {
         let state = &mut *self.0.borrow_mut();
+        state.cancel_smooth_scroll();
 
         let item_count = state.items.summary().count;
         if ix >= item_count {
@@ -764,6 +777,7 @@ impl ListState {
     /// as items in the overdraw get measured, and help offset scroll position changes accordingly.
     pub fn scrollbar_drag_started(&self) {
         let mut state = self.0.borrow_mut();
+        state.cancel_smooth_scroll();
         state.scrollbar_drag_start_height = Some(state.items.summary().height);
     }
 
@@ -942,6 +956,68 @@ impl StateInner {
         cx.notify(current_view);
     }
 
+    fn current_scroll_top(&self) -> ListOffset {
+        self.scroll_anchor
+            .map(|anchor| anchor.position)
+            .unwrap_or_else(|| match self.alignment {
+                ListAlignment::Top => ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                },
+                ListAlignment::Bottom => self.list_offset_at_y(self.max_scroll_offset()),
+            })
+    }
+
+    fn start_smooth_scroll(&mut self, now: Instant, delta: Point<Pixels>) -> bool {
+        if self.reset || delta.y == px(0.) {
+            return false;
+        }
+
+        // The list's measured height grows as items are measured, so the
+        // animation must not be clamped to the currently known extent.
+        // `scroll` clamps each increment against the extent at that moment.
+        let mut smooth_scroll = self.smooth_scroll.borrow_mut();
+        smooth_scroll.set_max_offset(now, point(Pixels::MAX, Pixels::MAX));
+
+        let current_offset = point(Pixels::ZERO, -self.scroll_top(&self.current_scroll_top()));
+        if !smooth_scroll.is_active() {
+            self.smooth_scroll_applied = current_offset;
+        }
+        smooth_scroll.update(now, delta, current_offset);
+        smooth_scroll.is_active()
+    }
+
+    fn apply_smooth_scroll(
+        &mut self,
+        position: Point<Pixels>,
+        current_view: EntityId,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let delta = position - self.smooth_scroll_applied;
+        self.smooth_scroll_applied = position;
+        if delta.y == px(0.) {
+            return;
+        }
+
+        let height = self
+            .last_layout_bounds
+            .map_or(px(0.), |bounds| bounds.size.height);
+        let mut scroll_top = self.current_scroll_top();
+        self.scroll(&mut scroll_top, height, delta.y, current_view, window, cx);
+
+        // Once the animation is done, resync with where the list actually
+        // ended up so the next event starts from reality.
+        if !self.smooth_scroll.borrow().is_active() {
+            self.smooth_scroll_applied =
+                point(Pixels::ZERO, -self.scroll_top(&self.current_scroll_top()));
+        }
+    }
+
+    fn cancel_smooth_scroll(&mut self) {
+        self.smooth_scroll.borrow_mut().cancel();
+    }
+
     fn logical_scroll_top(&self) -> ListOffset {
         self.scroll_anchor
             .map(|anchor| anchor.position)
@@ -987,6 +1063,7 @@ impl StateInner {
     }
 
     fn scroll_to(&mut self, mut scroll_top: ListOffset) {
+        self.cancel_smooth_scroll();
         let item_count = self.items.summary().count;
         if scroll_top.item_ix >= item_count {
             scroll_top.item_ix = item_count;
@@ -1443,6 +1520,7 @@ impl StateInner {
         if self.last_layout_bounds.is_none() {
             return;
         }
+        self.cancel_smooth_scroll();
 
         let scroll_max = self.max_scroll_offset();
         let new_scroll_top = (-point.y).max(px(0.)).min(scroll_max);
@@ -1658,18 +1736,52 @@ impl Element for List {
         // div-based scroll containers.
         let list_state = self.state.clone();
         let height = bounds.size.height;
-        let mut scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                list_state.0.borrow_mut().scroll(
-                    &mut scroll_top,
-                    height,
-                    event.delta.pixel_delta(px(20.)).y,
-                    current_view,
-                    window,
-                    cx,
-                )
+                // Discrete wheel events animate; precise deltas (trackpads)
+                // and touch pans are already continuous.
+                let smooth = !event.delta.precise()
+                    && event.source == ScrollSource::Pointer
+                    && !cx.reduce_motion();
+                if smooth {
+                    let delta = event.delta.pixel_delta(px(20.));
+                    let now = cx.background_executor().now();
+                    let smooth_scroll = {
+                        let mut state = list_state.0.borrow_mut();
+                        state
+                            .start_smooth_scroll(now, delta)
+                            .then(|| state.smooth_scroll.clone())
+                    };
+                    if let Some(smooth_scroll) = smooth_scroll {
+                        let list_state = list_state.clone();
+                        drive_smooth_scroll(
+                            smooth_scroll,
+                            current_view,
+                            window,
+                            move |position, window, cx| {
+                                list_state.0.borrow_mut().apply_smooth_scroll(
+                                    position,
+                                    current_view,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        );
+                    }
+                } else {
+                    let mut state = list_state.0.borrow_mut();
+                    state.cancel_smooth_scroll();
+                    let mut scroll_top = state.current_scroll_top();
+                    state.scroll(
+                        &mut scroll_top,
+                        height,
+                        event.delta.pixel_delta(px(20.)).y,
+                        current_view,
+                        window,
+                        cx,
+                    );
+                }
             }
         });
 
@@ -1765,6 +1877,7 @@ mod test {
     use gpui::{FocusHandle, ScrollDelta, ScrollEvent, StatefulInteractiveElement};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use std::time::Duration;
 
     use crate::{
         self as gpui, AnyElement, AppContext, Bounds, Context, Element, FollowMode,
@@ -2169,7 +2282,7 @@ mod test {
             ],
             [
                 (pixels(-10.), 70.),
-                (ScrollDelta::Lines(point(0., -1.)), 90.),
+                (pixels(-20.), 90.),
                 (pixels(10.), 80.),
                 (pixels(20.), 60.),
             ],
@@ -2205,6 +2318,53 @@ mod test {
         let offset = state.logical_scroll_top();
         assert_eq!(offset.item_ix, 4);
         assert_eq!(offset.offset_in_item, px(10.));
+    }
+
+    #[gpui::test]
+    fn test_wheel_scroll_is_smoothed(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        let state = ListState::new(20, crate::ListAlignment::Top, px(10.));
+
+        struct TestView(ListState);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div().h(px(20.)).w_full().into_any()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let view = cx.new(|_| TestView(state.clone()));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            view.clone().into_any_element()
+        });
+
+        // A line-based wheel event starts an animation instead of jumping.
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Lines(point(0., -2.)),
+            ..Default::default()
+        });
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(0.));
+
+        // Drive the animation to completion, redrawing like a real frame so
+        // newly exposed items get measured. The list converts wheel lines at
+        // 20px each, so two lines land exactly on item 2.
+        for _ in 0..30 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                view.clone().into_any_element()
+            });
+        }
+        assert_eq!(state.logical_scroll_top().item_ix, 2);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(0.));
     }
 
     #[gpui::test]

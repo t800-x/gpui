@@ -1,0 +1,1 @@
+gpui: Wheel scrolling in scrollable elements, `List`, and `UniformList` now animates with smooth-scroll physics instead of jumping by the wheel delta. Precise trackpad deltas and touch pans still scroll directly, and reduced-motion settings disable the animation.
