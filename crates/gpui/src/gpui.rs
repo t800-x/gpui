@@ -165,7 +165,7 @@ pub use element::{
 };
 pub use elements::scroll_physics;
 pub use elements::scroll_physics::{
-    SmoothScrollPhysics, SmoothScrollSettings, SmoothScrollState, drive_smooth_scroll,
+    ScrollStep, SmoothScrollPhysics, SmoothScrollSettings, SmoothScrollState, drive_smooth_scroll,
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use elements::surface;

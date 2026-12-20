@@ -18,7 +18,7 @@ use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
 use sum_tree::{Bias, SumTree};
 
-use super::scroll_physics::{SmoothScrollState, drive_smooth_scroll};
+use super::scroll_physics::{ScrollStep, SmoothScrollState, drive_smooth_scroll};
 
 type RenderItemFn = dyn FnMut(usize, &mut Window, &mut App) -> AnyElement + 'static;
 
@@ -1014,6 +1014,27 @@ impl StateInner {
         }
     }
 
+    /// Applies one glide increment, returning whether the list moved.
+    fn apply_smooth_scroll_delta(
+        &mut self,
+        delta: Point<Pixels>,
+        current_view: EntityId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        if delta.y == px(0.) {
+            return true;
+        }
+
+        let height = self
+            .last_layout_bounds
+            .map_or(px(0.), |bounds| bounds.size.height);
+        let mut scroll_top = self.current_scroll_top();
+        let before = scroll_top;
+        self.scroll(&mut scroll_top, height, delta.y, current_view, window, cx);
+        scroll_top != before
+    }
+
     fn cancel_smooth_scroll(&mut self) {
         self.smooth_scroll.borrow_mut().cancel();
     }
@@ -1739,12 +1760,64 @@ impl Element for List {
         let hitbox_id = prepaint.hitbox.id;
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
-                // Discrete wheel events animate; precise deltas (trackpads)
-                // and touch pans are already continuous.
-                let smooth = !event.delta.precise()
-                    && event.source == ScrollSource::Pointer
-                    && !cx.reduce_motion();
-                if smooth {
+                let pointer_scroll = event.source == ScrollSource::Pointer && !cx.reduce_motion();
+                if pointer_scroll && event.delta.precise() {
+                    // Touchpad pans move with the fingers. When the gesture ends,
+                    // the velocity of the recent movement carries on as a glide.
+                    let delta = event.delta.pixel_delta(px(20.));
+                    let now = cx.background_executor().now();
+                    let glide = {
+                        let mut state = list_state.0.borrow_mut();
+                        // Lists only scroll vertically, and the measured height
+                        // grows as items are measured, so leave the y extent
+                        // effectively unbounded.
+                        state
+                            .smooth_scroll
+                            .borrow_mut()
+                            .set_max_offset(now, point(Pixels::ZERO, Pixels::MAX));
+                        state
+                            .smooth_scroll
+                            .borrow_mut()
+                            .update_pan(now, delta, event.touch_phase);
+                        let mut scroll_top = state.current_scroll_top();
+                        state.scroll(&mut scroll_top, height, delta.y, current_view, window, cx);
+                        state
+                            .smooth_scroll
+                            .borrow()
+                            .is_active()
+                            .then(|| state.smooth_scroll.clone())
+                    };
+                    if let Some(smooth_scroll) = glide {
+                        let list_state = list_state.clone();
+                        drive_smooth_scroll(
+                            smooth_scroll,
+                            current_view,
+                            window,
+                            move |step, window, cx| {
+                                let mut state = list_state.0.borrow_mut();
+                                match step {
+                                    ScrollStep::To(position) => state.apply_smooth_scroll(
+                                        position,
+                                        current_view,
+                                        window,
+                                        cx,
+                                    ),
+                                    ScrollStep::By(delta) => {
+                                        if !state.apply_smooth_scroll_delta(
+                                            delta,
+                                            current_view,
+                                            window,
+                                            cx,
+                                        ) {
+                                            // The glide ran into an edge.
+                                            state.smooth_scroll.borrow_mut().stop_glide();
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                    }
+                } else if pointer_scroll && !event.delta.precise() {
                     let delta = event.delta.pixel_delta(px(20.));
                     let now = cx.background_executor().now();
                     let smooth_scroll = {
@@ -1759,13 +1832,15 @@ impl Element for List {
                             smooth_scroll,
                             current_view,
                             window,
-                            move |position, window, cx| {
-                                list_state.0.borrow_mut().apply_smooth_scroll(
-                                    position,
-                                    current_view,
-                                    window,
-                                    cx,
-                                );
+                            move |step, window, cx| {
+                                if let ScrollStep::To(position) = step {
+                                    list_state.0.borrow_mut().apply_smooth_scroll(
+                                        position,
+                                        current_view,
+                                        window,
+                                        cx,
+                                    );
+                                }
                             },
                         );
                     }
@@ -1874,7 +1949,9 @@ impl sum_tree::SeekTarget<'_, ListItemSummary, ListItemSummary> for Height {
 mod test {
 
     use accesskit::Role;
-    use gpui::{FocusHandle, ScrollDelta, ScrollEvent, StatefulInteractiveElement};
+    use gpui::{
+        FocusHandle, Point, ScrollDelta, ScrollEvent, StatefulInteractiveElement, TouchPhase,
+    };
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::time::Duration;
@@ -2365,6 +2442,61 @@ mod test {
         }
         assert_eq!(state.logical_scroll_top().item_ix, 2);
         assert_eq!(state.logical_scroll_top().offset_in_item, px(0.));
+    }
+
+    #[gpui::test]
+    fn test_touchpad_pan_glides_after_release(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+
+        let state = ListState::new(40, crate::ListAlignment::Top, px(10.)).measure_all();
+
+        struct TestView(ListState);
+        impl Render for TestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                list(self.0.clone(), |_, _, _| {
+                    div().h(px(20.)).w_full().into_any()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let view = cx.new(|_| TestView(state.clone()));
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            view.clone().into_any_element()
+        });
+
+        // A fast precise pan is applied as it arrives.
+        for _ in 0..5 {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(1.), px(1.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(-10.))),
+                touch_phase: TouchPhase::Moved,
+                ..Default::default()
+            });
+            cx.executor().advance_clock(Duration::from_millis(10));
+        }
+        let released = -state.scroll_px_offset_for_scrollbar().y;
+        assert_eq!(released, px(50.));
+
+        cx.simulate_event(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(Point::default()),
+            touch_phase: TouchPhase::Ended,
+            ..Default::default()
+        });
+
+        // Frames continue to move the list past where the fingers let go.
+        for _ in 0..80 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            cx.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                view.clone().into_any_element()
+            });
+        }
+        assert!(-state.scroll_px_offset_for_scrollbar().y > released + px(20.));
     }
 
     #[gpui::test]

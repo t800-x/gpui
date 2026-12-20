@@ -28,7 +28,7 @@ use std::{
 
 pub(super) mod tooltip;
 
-use super::scroll_physics::{SmoothScrollState, drive_smooth_scroll};
+use super::scroll_physics::{ScrollStep, SmoothScrollState, drive_smooth_scroll};
 
 const DRAG_THRESHOLD: f64 = 2.;
 
@@ -3194,12 +3194,14 @@ impl Interactivity {
                             delta_x = Pixels::ZERO;
                         }
                     }
-                    // Discrete wheel events animate. Precise deltas (trackpads) and touch
-                    // pans are already continuous, so they scroll directly.
-                    let smooth = !event.delta.precise()
-                        && event.source == ScrollSource::Pointer
-                        && !cx.reduce_motion();
-                    if smooth && let Some(smooth_scroll) = &smooth_scroll {
+                    let pointer_scroll =
+                        event.source == ScrollSource::Pointer && !cx.reduce_motion();
+
+                    // Discrete wheel events animate.
+                    if pointer_scroll
+                        && !event.delta.precise()
+                        && let Some(smooth_scroll) = &smooth_scroll
+                    {
                         let now = cx.background_executor().now();
                         smooth_scroll.borrow_mut().update(
                             now,
@@ -3211,30 +3213,79 @@ impl Interactivity {
                             smooth_scroll.clone(),
                             current_view,
                             window,
-                            move |position, _, _| {
-                                *offset.borrow_mut() = position.map(PrecisePixels::from);
+                            move |step, _, _| {
+                                if let ScrollStep::To(position) = step {
+                                    *offset.borrow_mut() = position.map(PrecisePixels::from);
+                                }
                             },
                         );
                         return;
                     }
 
-                    if let Some(smooth_scroll) = &smooth_scroll {
+                    // Touchpad pans move with the fingers. When the gesture ends, the
+                    // velocity of the recent movement carries on as a glide.
+                    let precise_pan = pointer_scroll && event.delta.precise();
+                    if !precise_pan && let Some(smooth_scroll) = &smooth_scroll {
                         smooth_scroll.borrow_mut().cancel();
                     }
 
-                    let mut scroll_offset = scroll_offset.borrow_mut();
-                    // A stationary axis may have a programmatic offset for the next layout.
-                    if !delta_y.is_zero() {
-                        scroll_offset.y = (scroll_offset.y + PrecisePixels::from(delta_y))
-                            .clamp(-scroll_max.y, PrecisePixels::ZERO);
-                    }
-                    if !delta_x.is_zero() {
-                        scroll_offset.x = (scroll_offset.x + PrecisePixels::from(delta_x))
-                            .clamp(-scroll_max.x, PrecisePixels::ZERO);
-                    }
-                    if *scroll_offset != old_scroll_offset {
-                        drop(scroll_offset);
-                        cx.notify(current_view);
+                    let applied = {
+                        let mut scroll_offset = scroll_offset.borrow_mut();
+                        // A stationary axis may have a programmatic offset for the next layout.
+                        if !delta_y.is_zero() {
+                            scroll_offset.y = (scroll_offset.y + PrecisePixels::from(delta_y))
+                                .clamp(-scroll_max.y, PrecisePixels::ZERO);
+                        }
+                        if !delta_x.is_zero() {
+                            scroll_offset.x = (scroll_offset.x + PrecisePixels::from(delta_x))
+                                .clamp(-scroll_max.x, PrecisePixels::ZERO);
+                        }
+                        if *scroll_offset != old_scroll_offset {
+                            cx.notify(current_view);
+                        }
+                        (*scroll_offset - old_scroll_offset).map(Pixels::from)
+                    };
+
+                    if precise_pan && let Some(smooth_scroll) = &smooth_scroll {
+                        let now = cx.background_executor().now();
+                        smooth_scroll
+                            .borrow_mut()
+                            .update_pan(now, applied, event.touch_phase);
+                        if smooth_scroll.borrow().is_active() {
+                            let offset = scroll_offset.clone();
+                            let glide_state = smooth_scroll.clone();
+                            drive_smooth_scroll(
+                                smooth_scroll.clone(),
+                                current_view,
+                                window,
+                                move |step, _, _| {
+                                    let mut offset = offset.borrow_mut();
+                                    match step {
+                                        ScrollStep::To(position) => {
+                                            *offset = position.map(PrecisePixels::from)
+                                        }
+                                        ScrollStep::By(delta) => {
+                                            let before = *offset;
+                                            if delta.x != Pixels::ZERO {
+                                                offset.x = (offset.x
+                                                    + PrecisePixels::from(delta.x))
+                                                .clamp(-scroll_max.x, PrecisePixels::ZERO);
+                                            }
+                                            if delta.y != Pixels::ZERO {
+                                                offset.y = (offset.y
+                                                    + PrecisePixels::from(delta.y))
+                                                .clamp(-scroll_max.y, PrecisePixels::ZERO);
+                                            }
+                                            if *offset == before {
+                                                // The glide ran into an edge.
+                                                drop(offset);
+                                                glide_state.borrow_mut().stop_glide();
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+                        }
                     }
                 }
             });
@@ -6566,6 +6617,43 @@ mod tests {
         });
 
         assert_eq!(scroll_handle.offset().y, px(-30.));
+    }
+
+    #[gpui::test]
+    fn released_touchpad_pan_glides_to_a_stop(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let scroll_handle = draw_smooth_scroll_test_view(cx);
+
+        let mut pan = |delta_y, phase| {
+            cx.simulate_event(ScrollEvent {
+                position: point(px(10.), px(10.)),
+                delta: ScrollDelta::Pixels(point(px(0.), px(delta_y))),
+                touch_phase: phase,
+                ..Default::default()
+            });
+            cx.executor().advance_clock(Duration::from_millis(10));
+        };
+
+        for _ in 0..5 {
+            pan(-10., TouchPhase::Moved);
+        }
+        let released = scroll_handle.offset().y;
+        assert_eq!(released, px(-50.));
+        pan(0., TouchPhase::Ended);
+
+        // The release keeps the pan's velocity, so the offset keeps moving.
+        let mut frames = 0;
+        loop {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            let callbacks = cx.update(|window, cx| window.simulate_next_frame(cx));
+            if callbacks == 0 {
+                break;
+            }
+            frames += 1;
+            assert!(frames < 1000, "the glide never stopped");
+        }
+        assert!(frames > 3, "expected several glide frames, got {frames}");
+        assert!(scroll_handle.offset().y < released - px(20.));
     }
 
     #[gpui::test]

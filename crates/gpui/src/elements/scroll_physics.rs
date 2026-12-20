@@ -1,12 +1,16 @@
-//! Smooth scrolling physics for discrete scroll inputs such as mouse wheels.
+//! Smooth scrolling physics for pointer scroll inputs.
 //!
-//! Built-in scrollable elements use this module automatically for discrete
-//! wheel events when reduced motion is not enabled. Custom scroll containers
-//! can use it directly:
+//! Discrete inputs such as mouse wheel notches are smoothed with an adaptive
+//! cubic-bezier curve. Continuous inputs such as touchpad pans are applied as
+//! they arrive, and the velocity of a released pan carries on as a friction
+//! glide. Built-in scrollable elements use this module automatically when
+//! reduced motion is not enabled. Custom scroll containers can use it
+//! directly:
 //!
-//! - [`SmoothScrollState`] tracks an animation and clamps it to the
-//!   container's scrollable range. Feed it deltas from scroll events with
-//!   [`SmoothScrollState::update`] and schedule frames with
+//! - [`SmoothScrollState`] tracks the running motion and clamps it to the
+//!   container's scrollable range. Feed it wheel deltas with
+//!   [`SmoothScrollState::update`], touchpad deltas with
+//!   [`SmoothScrollState::update_pan`], and schedule frames with
 //!   [`drive_smooth_scroll`].
 //! - [`SmoothScrollPhysics`] is the underlying adaptive curve, for containers
 //!   that schedule frames themselves or customize [`SmoothScrollSettings`].
@@ -14,11 +18,11 @@
 //! Scroll offsets use GPUI's convention: the origin is `(0, 0)`, and scrolling
 //! content down or right produces negative offsets bounded by `-max_offset`.
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Duration};
 
 use gpui_scheduler::Instant;
 
-use crate::{App, EntityId, Pixels, Point, Window, point};
+use crate::{App, EntityId, Pixels, Point, TouchPhase, Window, point, px};
 
 const MIN_DURATION: Duration = Duration::from_millis(50);
 const MAX_DURATION: Duration = Duration::from_millis(200);
@@ -28,6 +32,31 @@ const INTERVAL_RATIO: f64 = 2.0;
 const CURRENT_VELOCITY_WEIGHTING: f64 = 0.25;
 
 const STOP_DECELERATION_WEIGHTING: f64 = 0.4;
+
+/// Fraction of a glide's velocity shed per millisecond of friction. At this
+/// rate a glide keeps roughly a tenth of its speed after a second.
+const GLIDE_FRICTION_PER_MS: f64 = 0.004;
+
+/// A glide ends once its speed drops below this many pixels per second.
+const GLIDE_STOP_SPEED: f32 = 10.0;
+
+/// A pan released slower than this many pixels per second does not glide.
+const GLIDE_MIN_SPEED: f32 = 500.0;
+
+/// A pan stream that stays quiet for this long is treated as released, for
+/// platforms that do not report the end of a touchpad gesture.
+const PAN_RELEASE_DELAY: Duration = Duration::from_millis(50);
+
+/// Only velocities sampled this recently are averaged into the release
+/// velocity.
+const PAN_VELOCITY_RELEVANCE: Duration = Duration::from_millis(100);
+
+/// Samples closer together than this produce a volatile velocity, so they are
+/// folded into the next sample.
+const PAN_MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Upper bound on the velocities retained for the release estimate.
+const PAN_VELOCITY_QUEUE_SIZE: usize = 5;
 
 /// Tunables for [`SmoothScrollPhysics`].
 #[derive(Clone, Copy, Debug)]
@@ -238,12 +267,22 @@ impl SmoothScrollPhysics {
     /// Retargets the animation to `destination`, preserving the position and
     /// velocity it has at `now`.
     pub fn update(&mut self, now: Instant, destination: Point<Pixels>) {
+        self.update_with_velocity(now, destination, Point::default());
+    }
+
+    /// Like [`Self::update`], but a fresh animation starts from
+    /// `current_velocity` (pixels per second) instead of at rest.
+    fn update_with_velocity(
+        &mut self,
+        now: Instant,
+        destination: Point<Pixels>,
+        mut current_velocity: Point<Pixels>,
+    ) {
         if self.is_first_iteration {
             self.initialize_history(now);
         }
 
         let duration = self.compute_duration(now);
-        let mut current_velocity = Point::default();
 
         if !self.is_first_iteration {
             // If an additional event has not changed the destination, do not
@@ -413,9 +452,194 @@ fn clamp_offset(offset: Point<Pixels>, max_offset: Point<Pixels>) -> Point<Pixel
     offset.clamp(&point(-max_offset.x, -max_offset.y), &Point::default())
 }
 
+fn speed(velocity: Point<f32>) -> f32 {
+    (velocity.x * velocity.x + velocity.y * velocity.y).sqrt()
+}
+
+/// Velocities of recent pan intervals, averaged into a release velocity.
+///
+/// Each axis is tracked independently, so movement along one axis does not
+/// dilute the other's estimate. Movement is accumulated relative to the start
+/// of the gesture, so only differences matter and no absolute scroll offset is
+/// needed. Intervals shorter than [`PAN_MIN_SAMPLE_INTERVAL`] are folded into
+/// the next sample, because dividing a tiny time delta makes the velocity
+/// volatile.
+#[derive(Debug, Default)]
+struct PanVelocity {
+    x: AxisVelocity,
+    y: AxisVelocity,
+}
+
+impl PanVelocity {
+    fn reset(&mut self) {
+        self.x.reset();
+        self.y.reset();
+    }
+
+    /// Records movement that the container actually applied.
+    fn push(&mut self, now: Instant, applied: Point<Pixels>) {
+        if applied.x != Pixels::ZERO {
+            self.x.push(now, applied.x.as_f32());
+        }
+        if applied.y != Pixels::ZERO {
+            self.y.push(now, applied.y.as_f32());
+        }
+    }
+
+    /// Averages the still-relevant velocities at `now` and consumes the
+    /// samples, as ending a gesture does.
+    fn take_velocity(&mut self, now: Instant) -> Point<f32> {
+        point(self.x.take_velocity(now), self.y.take_velocity(now))
+    }
+
+    /// The average of the queued velocities, for deciding whether a release
+    /// could still glide. Does not consume the samples.
+    fn average_velocity(&self) -> Point<f32> {
+        point(self.x.average_velocity(), self.y.average_velocity())
+    }
+}
+
+/// Velocity samples for one axis, in pixels per second.
+#[derive(Debug, Default)]
+struct AxisVelocity {
+    queue: VecDeque<(Instant, f32)>,
+    last_sample_time: Option<Instant>,
+    last_sample_position: f32,
+    /// Movement accumulated since the gesture began.
+    distance: f32,
+}
+
+impl AxisVelocity {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn push(&mut self, now: Instant, applied: f32) {
+        self.distance += applied;
+
+        let Some(last_time) = self.last_sample_time else {
+            self.last_sample_time = Some(now);
+            self.last_sample_position = self.distance;
+            return;
+        };
+        let elapsed = now.saturating_duration_since(last_time);
+        if elapsed <= PAN_MIN_SAMPLE_INTERVAL {
+            return;
+        }
+
+        let velocity = (self.distance - self.last_sample_position) / elapsed.as_secs_f32();
+        self.last_sample_time = Some(now);
+        self.last_sample_position = self.distance;
+        self.queue.push_back((now, velocity));
+        while self.queue.len() > PAN_VELOCITY_QUEUE_SIZE {
+            self.queue.pop_front();
+        }
+    }
+
+    /// Fewer than two relevant samples do not make a fling.
+    fn take_velocity(&mut self, now: Instant) -> f32 {
+        let mut velocity = 0.0;
+        let mut count = 0;
+        for (time, sample) in self.queue.drain(..) {
+            if now.saturating_duration_since(time) < PAN_VELOCITY_RELEVANCE {
+                velocity += sample;
+                count += 1;
+            }
+        }
+        if count > 1 {
+            velocity / count as f32
+        } else {
+            0.0
+        }
+    }
+
+    fn average_velocity(&self) -> f32 {
+        if self.queue.len() < 2 {
+            return 0.0;
+        }
+        self.queue.iter().map(|(_, sample)| sample).sum::<f32>() / self.queue.len() as f32
+    }
+}
+
+/// Post-release momentum for a touchpad pan.
+///
+/// Each sample reports the movement since the previous one. The velocity
+/// decays exponentially with friction, and the movement is the exact integral
+/// of that decay, so the trajectory does not depend on the frame rate.
+#[derive(Debug)]
+struct Glide {
+    /// In pixels per second.
+    velocity: Point<f32>,
+    last_sample: Instant,
+}
+
+impl Glide {
+    fn new(now: Instant, velocity: Point<f32>) -> Self {
+        Self {
+            velocity,
+            last_sample: now,
+        }
+    }
+
+    fn sample(&mut self, now: Instant) -> Point<Pixels> {
+        let elapsed_ms = now
+            .saturating_duration_since(self.last_sample)
+            .as_secs_f64()
+            * 1000.0;
+        self.last_sample = now;
+        if elapsed_ms <= 0.0 {
+            return Point::default();
+        }
+
+        let decay = (1.0 - GLIDE_FRICTION_PER_MS).powf(elapsed_ms) as f32;
+        // Integral of `v0 * decay^t` over the interval, in seconds.
+        let travel = (decay - 1.0) / (1.0 - GLIDE_FRICTION_PER_MS).ln() as f32 / 1000.0;
+        let movement = (self.velocity * travel).map(px);
+        self.velocity *= decay;
+        // Each axis stops on its own once it is slow enough to be imperceptible.
+        if self.velocity.x.abs() <= GLIDE_STOP_SPEED {
+            self.velocity.x = 0.0;
+        }
+        if self.velocity.y.abs() <= GLIDE_STOP_SPEED {
+            self.velocity.y = 0.0;
+        }
+        movement
+    }
+
+    fn velocity_at(&self, now: Instant) -> Point<f32> {
+        let elapsed_ms = now
+            .saturating_duration_since(self.last_sample)
+            .as_secs_f64()
+            * 1000.0;
+        self.velocity * (1.0 - GLIDE_FRICTION_PER_MS).powf(elapsed_ms) as f32
+    }
+
+    fn is_finished(&self) -> bool {
+        self.velocity == Point::default()
+    }
+}
+
+/// One step of a smooth scroll.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollStep {
+    /// Move to an absolute scroll offset.
+    To(Point<Pixels>),
+    /// Move by an amount relative to the current offset.
+    By(Point<Pixels>),
+}
+
+impl ScrollStep {
+    fn is_noop(&self) -> bool {
+        match self {
+            Self::To(_) => false,
+            Self::By(delta) => *delta == Point::default(),
+        }
+    }
+}
+
 /// Per-scroll-container smooth scrolling state.
 ///
-/// This owns the running animation and the scrollable range it is allowed to
+/// This owns the running motion and the scrollable range it is allowed to
 /// reach. It is shared by every frame of the element, so a scroll event that
 /// arrives mid-animation extends the existing curve instead of restarting it.
 #[derive(Debug, Default)]
@@ -423,6 +647,12 @@ pub struct SmoothScrollState {
     physics: Option<SmoothScrollPhysics>,
     max_offset: Point<Pixels>,
     frame_scheduled: bool,
+    glide: Option<Glide>,
+    pan_velocity: PanVelocity,
+    last_pan_event: Option<Instant>,
+    /// Whether the platform reported the end of the pan. Later movement is
+    /// then the platform's own momentum, which must not get another glide.
+    pan_released: bool,
 }
 
 impl SmoothScrollState {
@@ -431,10 +661,20 @@ impl SmoothScrollState {
         Self::default()
     }
 
-    /// Feeds a scroll delta into the animation. `current_offset` is the
+    /// Feeds a wheel scroll delta into the animation. `current_offset` is the
     /// container's offset right now. `delta` uses the same sign convention as
     /// scroll offsets, so a downward wheel event has a negative `y`.
     pub fn update(&mut self, now: Instant, delta: Point<Pixels>, current_offset: Point<Pixels>) {
+        // Carry a running glide's velocity into the new animation so the
+        // transition does not feel like a stop.
+        let carried_velocity = self
+            .glide
+            .as_ref()
+            .map(|glide| glide.velocity_at(now))
+            .unwrap_or_default();
+        self.stop_pan();
+        self.pan_released = false;
+
         let start = self
             .physics
             .as_ref()
@@ -452,22 +692,100 @@ impl SmoothScrollState {
             None => {
                 let mut physics =
                     SmoothScrollPhysics::new(now, current_offset, SmoothScrollSettings::default());
-                physics.update(now, destination);
+                physics.update_with_velocity(now, destination, carried_velocity.map(px));
                 self.physics = Some(physics);
             }
         }
     }
 
-    /// Advances the animation to `now` and returns the offset to apply.
+    /// Feeds a touchpad pan delta into the state.
     ///
-    /// Returns `None` once there is no active animation.
-    pub fn tick(&mut self, now: Instant) -> Option<Point<Pixels>> {
-        let physics = self.physics.as_mut()?;
-        let position = clamp_offset(physics.position_at(now), self.max_offset);
-        if physics.is_finished(now) {
-            self.physics = None;
+    /// The caller applies `delta` to its scroll offset immediately; this only
+    /// records the movement. `phase` is the touch phase the platform reported
+    /// for the event. Platforms that do not report phases may pass
+    /// [`TouchPhase::Moved`] for every event; a pause in the stream then counts
+    /// as the end of the gesture.
+    ///
+    /// Once the gesture ends, the velocity of the recent movement carries on
+    /// as a glide, which the caller drives with [`drive_smooth_scroll`].
+    pub fn update_pan(&mut self, now: Instant, delta: Point<Pixels>, phase: TouchPhase) {
+        match phase {
+            TouchPhase::Started => {
+                self.cancel();
+            }
+            TouchPhase::Moved => {
+                // New movement takes over from a glide or wheel animation.
+                if delta != Point::default() {
+                    self.glide = None;
+                    self.physics = None;
+                }
+                if let Some(last) = self.last_pan_event
+                    && now.saturating_duration_since(last) > PAN_RELEASE_DELAY
+                {
+                    // The previous stream already went quiet; start fresh so its
+                    // samples don't skew this gesture's velocity.
+                    self.pan_velocity.reset();
+                    self.pan_released = false;
+                }
+            }
+            TouchPhase::Ended => {
+                self.pan_released = true;
+            }
+            TouchPhase::Cancelled => {
+                self.cancel();
+                return;
+            }
         }
-        Some(position)
+
+        self.pan_velocity.push(now, delta);
+        self.last_pan_event = Some(now);
+
+        // A duplicate end event should not cut a glide that already started.
+        if phase == TouchPhase::Ended && self.glide.is_none() {
+            self.release_pan(now);
+        }
+    }
+
+    /// Advances the running motion to `now` and returns the step to apply.
+    ///
+    /// Returns `None` once there is nothing left to animate.
+    pub fn tick(&mut self, now: Instant) -> Option<ScrollStep> {
+        loop {
+            if let Some(glide) = self.glide.as_mut() {
+                let movement = glide.sample(now);
+                if glide.is_finished() {
+                    self.glide = None;
+                }
+                return Some(ScrollStep::By(movement));
+            }
+
+            if let Some(physics) = self.physics.as_mut() {
+                let position = clamp_offset(physics.position_at(now), self.max_offset);
+                if physics.is_finished(now) {
+                    self.physics = None;
+                }
+                return Some(ScrollStep::To(position));
+            }
+
+            let last_event = self.last_pan_event?;
+            if now.saturating_duration_since(last_event) >= PAN_RELEASE_DELAY {
+                if self.pan_released {
+                    // The platform's own momentum has run out; nothing to add.
+                    self.stop_pan();
+                    return None;
+                }
+                self.release_pan(now);
+                continue;
+            }
+
+            if self.pan_may_glide() {
+                // Keep frames coming until the release delay elapses.
+                return Some(ScrollStep::By(Point::default()));
+            }
+
+            self.stop_pan();
+            return None;
+        }
     }
 
     /// Records the scrollable range as positive extents, retargeting the
@@ -487,25 +805,63 @@ impl SmoothScrollState {
     /// Stops any running animation immediately.
     pub fn cancel(&mut self) {
         self.physics = None;
+        self.glide = None;
+        self.pan_velocity.reset();
+        self.last_pan_event = None;
+        self.pan_released = false;
     }
 
-    /// Returns whether an animation is currently running.
+    /// Stops a running glide, for example when the container cannot scroll any
+    /// further in the glide's direction.
+    pub fn stop_glide(&mut self) {
+        self.glide = None;
+    }
+
+    /// Returns whether motion is currently running or waiting to glide.
     pub fn is_active(&self) -> bool {
-        self.physics.is_some()
+        self.physics.is_some() || self.glide.is_some() || self.pan_may_glide()
+    }
+
+    fn pan_may_glide(&self) -> bool {
+        !self.pan_released
+            && self.last_pan_event.is_some()
+            && speed(self.pan_velocity.average_velocity()) > GLIDE_MIN_SPEED
+    }
+
+    fn stop_pan(&mut self) {
+        self.glide = None;
+        self.pan_velocity.reset();
+        self.last_pan_event = None;
+    }
+
+    fn release_pan(&mut self, now: Instant) {
+        let mut velocity = self.pan_velocity.take_velocity(now);
+        // No point carrying velocity into an axis that has nowhere to go.
+        if self.max_offset.x == Pixels::ZERO {
+            velocity.x = 0.0;
+        }
+        if self.max_offset.y == Pixels::ZERO {
+            velocity.y = 0.0;
+        }
+        self.pan_velocity.reset();
+        self.last_pan_event = None;
+        if speed(velocity) > GLIDE_MIN_SPEED {
+            self.glide = Some(Glide::new(now, velocity));
+        }
     }
 }
 
-/// Advances the smooth scroll animation in `state` once per rendered frame,
-/// passing each sampled position to `apply` and notifying `view`.
+/// Advances the smooth scroll motion in `state` once per rendered frame,
+/// passing each step to `apply` and notifying `view`.
 ///
-/// Call this after [`SmoothScrollState::update`]. Repeated calls are ignored
-/// while a frame is already scheduled; the scheduled frame samples the latest
-/// state.
+/// Call this after [`SmoothScrollState::update`] or
+/// [`SmoothScrollState::update_pan`]. Repeated calls are ignored while a frame
+/// is already scheduled; the scheduled frame samples the latest state.
 pub fn drive_smooth_scroll(
     state: Rc<RefCell<SmoothScrollState>>,
     view: EntityId,
     window: &mut Window,
-    apply: impl Fn(Point<Pixels>, &mut Window, &mut App) + 'static,
+    apply: impl Fn(ScrollStep, &mut Window, &mut App) + 'static,
 ) {
     drive_smooth_scroll_with(state, view, Rc::new(apply), window);
 }
@@ -513,7 +869,7 @@ pub fn drive_smooth_scroll(
 fn drive_smooth_scroll_with(
     state: Rc<RefCell<SmoothScrollState>>,
     view: EntityId,
-    apply: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>,
+    apply: Rc<dyn Fn(ScrollStep, &mut Window, &mut App)>,
     window: &mut Window,
 ) {
     if state.borrow().frame_scheduled {
@@ -526,19 +882,21 @@ fn drive_smooth_scroll_with(
 fn schedule_smooth_scroll_frame(
     state: Rc<RefCell<SmoothScrollState>>,
     view: EntityId,
-    apply: Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>,
+    apply: Rc<dyn Fn(ScrollStep, &mut Window, &mut App)>,
     window: &mut Window,
 ) {
     window.on_next_frame(move |window, cx| {
         let now = cx.background_executor().now();
-        let position = {
+        let step = {
             let mut state = state.borrow_mut();
             state.frame_scheduled = false;
             state.tick(now)
         };
-        if let Some(position) = position {
-            apply(position, window, cx);
-            cx.notify(view);
+        if let Some(step) = step {
+            if !step.is_noop() {
+                apply(step, window, cx);
+                cx.notify(view);
+            }
             drive_smooth_scroll_with(state, view, apply, window);
         }
     });
@@ -547,7 +905,7 @@ fn schedule_smooth_scroll_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::px;
+    use crate::{TouchPhase, px};
 
     fn assert_close(actual: Pixels, expected: Pixels) {
         assert!(
@@ -656,10 +1014,244 @@ mod tests {
         // The destination is clamped, so the animation ends at the edge.
         let mut now = start;
         let mut position = None;
-        while let Some(next) = state.tick(now) {
+        while let Some(ScrollStep::To(next)) = state.tick(now) {
             position = Some(next);
             now += Duration::from_millis(16);
         }
         assert_eq!(position, Some(point(px(-50.), px(0.))));
+    }
+
+    fn pan(state: &mut SmoothScrollState, now: Instant, delta: Point<Pixels>, phase: TouchPhase) {
+        state.update_pan(now, delta, phase);
+    }
+
+    /// Pans quickly upward by 10px every 10ms and returns the time of the last
+    /// event.
+    fn fast_pan(state: &mut SmoothScrollState, start: Instant) -> Instant {
+        state.set_max_offset(start, point(px(10_000.), px(10_000.)));
+        let mut now = start;
+        for _ in 0..5 {
+            now += Duration::from_millis(10);
+            pan(state, now, point(px(0.), px(-10.)), TouchPhase::Moved);
+        }
+        now
+    }
+
+    fn run_glide(state: &mut SmoothScrollState, start: Instant) -> Vec<Point<Pixels>> {
+        let mut steps = Vec::new();
+        let mut now = start;
+        while let Some(step) = state.tick(now) {
+            match step {
+                ScrollStep::By(delta) => steps.push(delta),
+                ScrollStep::To(position) => panic!("unexpected absolute step {position:?}"),
+            }
+            now += Duration::from_millis(8);
+            assert!(steps.len() < 10_000, "glide never stopped");
+        }
+        steps
+    }
+
+    #[test]
+    fn pan_velocity_averages_recent_samples() {
+        let start = Instant::now();
+        let mut state = SmoothScrollState::default();
+        let last_event = fast_pan(&mut state, start);
+
+        let velocity = state.pan_velocity.average_velocity();
+        assert!(
+            (velocity.y + 1000.).abs() < 1.,
+            "expected about -1000px/s, got {velocity:?}"
+        );
+        assert_eq!(state.pan_velocity.take_velocity(last_event).y, velocity.y);
+        // Taking the velocity ends the gesture's sample queue.
+        assert_eq!(state.pan_velocity.average_velocity(), Point::default());
+    }
+
+    #[test]
+    fn released_pan_glides_past_the_release_point_and_stops() {
+        let start = Instant::now();
+        let mut state = SmoothScrollState::default();
+        let released_at = fast_pan(&mut state, start);
+        pan(
+            &mut state,
+            released_at + Duration::from_millis(10),
+            Point::default(),
+            TouchPhase::Ended,
+        );
+        assert!(state.is_active());
+
+        let steps = run_glide(&mut state, released_at);
+        assert!(steps.len() > 3, "the glide should span several frames");
+        let coasted: Pixels = steps.iter().map(|step| step.y).sum();
+        assert!(
+            coasted < px(-20.),
+            "expected to coast well past the release point, moved {coasted:?}"
+        );
+        assert!(!state.is_active());
+    }
+
+    #[test]
+    fn slow_pan_does_not_glide() {
+        let start = Instant::now();
+        let mut state = SmoothScrollState::default();
+        let mut now = start;
+        for _ in 0..5 {
+            now += Duration::from_millis(50);
+            pan(&mut state, now, point(px(0.), px(-1.)), TouchPhase::Moved);
+        }
+        pan(
+            &mut state,
+            now + Duration::from_millis(10),
+            Point::default(),
+            TouchPhase::Ended,
+        );
+
+        assert!(!state.is_active());
+        assert_eq!(state.tick(now), None);
+    }
+
+    #[test]
+    fn new_pan_input_stops_the_glide() {
+        let start = Instant::now();
+        let mut state = SmoothScrollState::default();
+        let released_at = fast_pan(&mut state, start);
+        pan(
+            &mut state,
+            released_at + Duration::from_millis(10),
+            Point::default(),
+            TouchPhase::Ended,
+        );
+        assert!(state.glide.is_some());
+
+        pan(
+            &mut state,
+            released_at + Duration::from_millis(20),
+            point(px(0.), px(-1.)),
+            TouchPhase::Started,
+        );
+        assert!(state.glide.is_none());
+    }
+
+    #[test]
+    fn glide_distance_is_frame_rate_independent() {
+        fn coast(frame_ms: u64) -> Pixels {
+            let start = Instant::now();
+            let mut state = SmoothScrollState::default();
+            let released_at = fast_pan(&mut state, start);
+            pan(
+                &mut state,
+                released_at + Duration::from_millis(10),
+                Point::default(),
+                TouchPhase::Ended,
+            );
+
+            let mut total = px(0.);
+            let mut now = released_at;
+            while let Some(step) = state.tick(now) {
+                if let ScrollStep::By(delta) = step {
+                    total += delta.y;
+                }
+                now += Duration::from_millis(frame_ms);
+            }
+            total
+        }
+
+        let at_60hz = coast(16);
+        let at_120hz = coast(8);
+        assert!(
+            (at_60hz - at_120hz).abs() < px(1.),
+            "frame rate changed the distance: {at_60hz:?} vs {at_120hz:?}"
+        );
+    }
+
+    #[test]
+    fn quiet_pan_glides_without_a_reported_end() {
+        let start = Instant::now();
+        let mut state = SmoothScrollState::default();
+        let last_event = fast_pan(&mut state, start);
+        assert!(state.glide.is_none());
+
+        // Frames keep the stream alive until the release delay passes.
+        let mut now = last_event + Duration::from_millis(8);
+        assert_eq!(state.tick(now), Some(ScrollStep::By(Point::default())));
+
+        now = last_event + PAN_RELEASE_DELAY + Duration::from_millis(1);
+        let steps = run_glide(&mut state, now);
+        let coasted: Pixels = steps.iter().map(|step| step.y).sum();
+        assert!(coasted < px(0.));
+        assert!(!state.is_active());
+    }
+
+    #[test]
+    fn duplicate_end_keeps_the_glide_running() {
+        let start = Instant::now();
+        let mut state = SmoothScrollState::default();
+        let released_at = fast_pan(&mut state, start);
+        pan(
+            &mut state,
+            released_at + Duration::from_millis(10),
+            Point::default(),
+            TouchPhase::Ended,
+        );
+        let velocity = state.glide.as_ref().unwrap().velocity;
+
+        pan(
+            &mut state,
+            released_at + Duration::from_millis(20),
+            Point::default(),
+            TouchPhase::Ended,
+        );
+
+        assert_eq!(state.glide.as_ref().unwrap().velocity, velocity);
+    }
+
+    #[test]
+    fn platform_momentum_does_not_start_a_second_glide() {
+        let start = Instant::now();
+        let mut state = SmoothScrollState::default();
+        let last = fast_pan(&mut state, start);
+        pan(
+            &mut state,
+            last + Duration::from_millis(10),
+            Point::default(),
+            TouchPhase::Ended,
+        );
+        assert!(state.glide.is_some());
+
+        // Momentum from the platform arrives as movement after the end.
+        for step in 1..=3 {
+            pan(
+                &mut state,
+                last + Duration::from_millis(10 * step),
+                point(px(0.), px(-10.)),
+                TouchPhase::Moved,
+            );
+        }
+        assert!(state.glide.is_none());
+
+        // Once the platform's momentum goes quiet, nothing else glides.
+        let quiet = last + Duration::from_millis(40) + PAN_RELEASE_DELAY + Duration::from_millis(1);
+        assert_eq!(state.tick(quiet), None);
+    }
+
+    #[test]
+    fn wheel_update_cancels_the_glide() {
+        let start = Instant::now();
+        let mut state = SmoothScrollState::default();
+        let released_at = fast_pan(&mut state, start);
+        pan(
+            &mut state,
+            released_at + Duration::from_millis(10),
+            Point::default(),
+            TouchPhase::Ended,
+        );
+        assert!(state.glide.is_some());
+
+        state.update(
+            released_at + Duration::from_millis(20),
+            point(px(0.), px(-5.)),
+            Point::default(),
+        );
+        assert!(state.glide.is_none());
     }
 }
