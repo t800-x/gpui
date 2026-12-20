@@ -1,3 +1,19 @@
+//! Smooth scrolling physics for discrete scroll inputs such as mouse wheels.
+//!
+//! Built-in scrollable elements use this module automatically for discrete
+//! wheel events when reduced motion is not enabled. Custom scroll containers
+//! can use it directly:
+//!
+//! - [`SmoothScrollState`] tracks an animation and clamps it to the
+//!   container's scrollable range. Feed it deltas from scroll events with
+//!   [`SmoothScrollState::update`] and schedule frames with
+//!   [`drive_smooth_scroll`].
+//! - [`SmoothScrollPhysics`] is the underlying adaptive curve, for containers
+//!   that schedule frames themselves or customize [`SmoothScrollSettings`].
+//!
+//! Scroll offsets use GPUI's convention: the origin is `(0, 0)`, and scrolling
+//! content down or right produces negative offsets bounded by `-max_offset`.
+
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use gpui_scheduler::Instant;
@@ -15,7 +31,7 @@ const STOP_DECELERATION_WEIGHTING: f64 = 0.4;
 
 /// Tunables for [`SmoothScrollPhysics`].
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct SmoothScrollSettings {
+pub struct SmoothScrollSettings {
     /// Minimum animation duration per event.
     pub min_duration: Duration,
     /// Maximum animation duration per event.
@@ -177,9 +193,13 @@ fn get_slope(t: f64, a1: f64, a2: f64) -> f64 {
     3.0 * a(a1, a2) * t * t + 2.0 * b(a1, a2) * t + c(a1)
 }
 
-/// The adaptive bezier animation
+/// An adaptive cubic-bezier animation that preserves velocity across retargeting.
+///
+/// `SmoothScrollPhysics` computes positions and velocities for a scroll offset
+/// over time. Most applications should use [`SmoothScrollState`] instead, which
+/// manages retargeting and clamping against a scrollable range.
 #[derive(Debug)]
-pub(crate) struct SmoothScrollPhysics {
+pub struct SmoothScrollPhysics {
     settings: SmoothScrollSettings,
     /// The previous three event timestamps, used to average intervals.
     previous_event_times: [Instant; 3],
@@ -193,7 +213,15 @@ pub(crate) struct SmoothScrollPhysics {
 }
 
 impl SmoothScrollPhysics {
-    fn new(now: Instant, start_position: Point<Pixels>, settings: SmoothScrollSettings) -> Self {
+    /// Creates a new animation starting at `start_position` at `now`.
+    ///
+    /// Call [`Self::update`] to set the initial destination before sampling
+    /// positions or velocities.
+    pub fn new(
+        now: Instant,
+        start_position: Point<Pixels>,
+        settings: SmoothScrollSettings,
+    ) -> Self {
         Self {
             settings,
             previous_event_times: [now; 3],
@@ -207,9 +235,9 @@ impl SmoothScrollPhysics {
         }
     }
 
-    /// Retargets the animation, preserving the position and velocity it has at
-    /// `now`.
-    fn update(&mut self, now: Instant, destination: Point<Pixels>) {
+    /// Retargets the animation to `destination`, preserving the position and
+    /// velocity it has at `now`.
+    pub fn update(&mut self, now: Instant, destination: Point<Pixels>) {
         if self.is_first_iteration {
             self.initialize_history(now);
         }
@@ -239,15 +267,18 @@ impl SmoothScrollPhysics {
         self.is_first_iteration = false;
     }
 
-    fn destination(&self) -> Point<Pixels> {
+    /// Returns the current destination of the animation.
+    pub fn destination(&self) -> Point<Pixels> {
         self.destination
     }
 
-    fn is_finished(&self, now: Instant) -> bool {
+    /// Returns whether the animation has reached its destination at `now`.
+    pub fn is_finished(&self, now: Instant) -> bool {
         self.duration.is_zero() || now > self.start_time + self.duration
     }
 
-    fn position_at(&self, now: Instant) -> Point<Pixels> {
+    /// Returns the animated position at `now`.
+    pub fn position_at(&self, now: Instant) -> Point<Pixels> {
         if self.is_finished(now) {
             return self.destination;
         }
@@ -261,7 +292,8 @@ impl SmoothScrollPhysics {
         )
     }
 
-    fn velocity_at(&self, now: Instant) -> Point<Pixels> {
+    /// Returns the animated velocity in pixels per second at `now`.
+    pub fn velocity_at(&self, now: Instant) -> Point<Pixels> {
         if self.is_finished(now) {
             return Point::default();
         }
@@ -387,21 +419,22 @@ fn clamp_offset(offset: Point<Pixels>, max_offset: Point<Pixels>) -> Point<Pixel
 /// reach. It is shared by every frame of the element, so a scroll event that
 /// arrives mid-animation extends the existing curve instead of restarting it.
 #[derive(Debug, Default)]
-pub(crate) struct SmoothScrollState {
+pub struct SmoothScrollState {
     physics: Option<SmoothScrollPhysics>,
     max_offset: Point<Pixels>,
     frame_scheduled: bool,
 }
 
 impl SmoothScrollState {
+    /// Creates an inactive smooth scroll state with default physics settings.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Feeds a scroll delta into the animation. `current_offset` is the
-    /// container's offset right now.
-    pub(crate) fn update(
-        &mut self,
-        now: Instant,
-        delta: Point<Pixels>,
-        current_offset: Point<Pixels>,
-    ) {
+    /// container's offset right now. `delta` uses the same sign convention as
+    /// scroll offsets, so a downward wheel event has a negative `y`.
+    pub fn update(&mut self, now: Instant, delta: Point<Pixels>, current_offset: Point<Pixels>) {
         let start = self
             .physics
             .as_ref()
@@ -425,9 +458,10 @@ impl SmoothScrollState {
         }
     }
 
-    /// Advances the animation to `now`, returning the offset to apply. The
-    /// returned offset is `None` once there is nothing left to animate.
-    fn tick(&mut self, now: Instant) -> Option<Point<Pixels>> {
+    /// Advances the animation to `now` and returns the offset to apply.
+    ///
+    /// Returns `None` once there is no active animation.
+    pub fn tick(&mut self, now: Instant) -> Option<Point<Pixels>> {
         let physics = self.physics.as_mut()?;
         let position = clamp_offset(physics.position_at(now), self.max_offset);
         if physics.is_finished(now) {
@@ -436,9 +470,11 @@ impl SmoothScrollState {
         Some(position)
     }
 
-    /// Records the scrollable range, retargeting the animation if it now
-    /// reaches past the edge.
-    pub(crate) fn set_max_offset(&mut self, now: Instant, max_offset: Point<Pixels>) {
+    /// Records the scrollable range as positive extents, retargeting the
+    /// animation if it now reaches past the edge.
+    ///
+    /// Valid offsets range from `-max_offset` to `(0, 0)`.
+    pub fn set_max_offset(&mut self, now: Instant, max_offset: Point<Pixels>) {
         self.max_offset = max_offset;
         if let Some(physics) = self.physics.as_mut() {
             let destination = clamp_offset(physics.destination(), max_offset);
@@ -448,18 +484,24 @@ impl SmoothScrollState {
         }
     }
 
-    pub(crate) fn cancel(&mut self) {
+    /// Stops any running animation immediately.
+    pub fn cancel(&mut self) {
         self.physics = None;
     }
 
-    pub(crate) fn is_active(&self) -> bool {
+    /// Returns whether an animation is currently running.
+    pub fn is_active(&self) -> bool {
         self.physics.is_some()
     }
 }
 
 /// Advances the smooth scroll animation in `state` once per rendered frame,
 /// passing each sampled position to `apply` and notifying `view`.
-pub(crate) fn drive_smooth_scroll(
+///
+/// Call this after [`SmoothScrollState::update`]. Repeated calls are ignored
+/// while a frame is already scheduled; the scheduled frame samples the latest
+/// state.
+pub fn drive_smooth_scroll(
     state: Rc<RefCell<SmoothScrollState>>,
     view: EntityId,
     window: &mut Window,

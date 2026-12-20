@@ -8,7 +8,7 @@ mod image_cache;
 mod img;
 mod interactivity;
 mod list;
-mod scroll_physics;
+pub mod scroll_physics;
 mod surface;
 mod svg;
 mod text;

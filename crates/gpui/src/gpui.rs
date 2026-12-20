@@ -163,6 +163,10 @@ pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,
     RenderOnce,
 };
+pub use elements::scroll_physics;
+pub use elements::scroll_physics::{
+    SmoothScrollPhysics, SmoothScrollSettings, SmoothScrollState, drive_smooth_scroll,
+};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use elements::surface;
 #[doc(hidden)]

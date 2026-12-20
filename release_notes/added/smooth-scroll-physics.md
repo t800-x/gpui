@@ -1,0 +1,1 @@
+gpui: Expose `gpui::scroll_physics` with `SmoothScrollState`, `SmoothScrollPhysics`, `SmoothScrollSettings`, and `drive_smooth_scroll` so custom scroll containers can opt into the same smooth wheel-scrolling animation as GPUI's built-in scrollable elements.
