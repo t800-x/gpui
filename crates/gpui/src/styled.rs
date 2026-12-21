@@ -1,9 +1,9 @@
 use crate::{
     AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle, DefiniteLength,
-    Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
-    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, SharedString,
-    StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement,
-    UnderlineStyle, WhiteSpace, px, relative, rems,
+    Display, Fill, Filter, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
+    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, Pixels,
+    SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
+    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 
 const ELLIPSIS: SharedString = SharedString::new_static("…");
@@ -768,6 +768,46 @@ pub trait Styled: Sized {
     /// Sets the opacity of this element and its children.
     fn opacity(mut self, opacity: f32) -> Self {
         self.style().opacity = Some(opacity);
+        self
+    }
+
+    /// Blurs the content behind this element, like CSS `backdrop-filter: blur(<radius>)`.
+    ///
+    /// The element's own background and children are not blurred; typically the element
+    /// then paints a translucent background on top to tint the frosted backdrop.
+    ///
+    /// This adds to the element's backdrop filter chain. A later
+    /// [`Styled::backdrop_filter`] call replaces the chain accumulated so far; call
+    /// `backdrop_filter` first if you want to append a blur to an explicit chain.
+    fn backdrop_blur(mut self, radius: impl Into<Pixels>) -> Self {
+        self.style()
+            .backdrop_filter
+            .get_or_insert_with(Vec::new)
+            .push(Filter::Blur(radius.into()));
+        self
+    }
+
+    /// Adjusts the saturation of the content behind this element, as a percentage,
+    /// like CSS `backdrop-filter: saturate(<percent>%)`.
+    ///
+    /// `100` leaves colors unchanged, `0` renders the backdrop grayscale, and values
+    /// above `100` boost saturation. This adds to the element's backdrop filter chain.
+    fn backdrop_saturate(mut self, percent: f32) -> Self {
+        self.style()
+            .backdrop_filter
+            .get_or_insert_with(Vec::new)
+            .push(Filter::Saturate(percent));
+        self
+    }
+
+    /// Replaces the list of filters applied to the content behind this element,
+    /// like CSS `backdrop-filter`.
+    ///
+    /// Any backdrop filters set before this call are discarded. To add one filter to
+    /// the chain, use a convenience setter such as [`Styled::backdrop_blur`] or
+    /// [`Styled::backdrop_saturate`].
+    fn backdrop_filter(mut self, filters: impl Into<Vec<Filter>>) -> Self {
+        self.style().backdrop_filter = Some(filters.into());
         self
     }
 

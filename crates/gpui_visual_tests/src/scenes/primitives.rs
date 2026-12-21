@@ -6,7 +6,7 @@ use gpui::{
     ParentElement as _, PathBuilder, PathStyle, Pixels, ScrollHandle,
     StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledImage as _,
     UnderlineStyle, Window, checkerboard, div, hsla, img, linear_color_stop, linear_gradient,
-    pattern_slash, point, px, quad, rgb, size, svg, transparent_black,
+    pattern_slash, point, px, quad, rgb, rgba, size, svg, transparent_black,
 };
 
 use crate::{
@@ -702,6 +702,74 @@ pub(crate) fn opacity_blend() -> SceneSpec {
                     );
                 }
                 scene_root(&palette, "opacity_blend").child(grid)
+            })
+        },
+    )
+}
+
+pub(crate) fn backdrop_filter() -> SceneSpec {
+    SceneSpec::new(
+        "backdrop_filter",
+        "Frosted panels over a grid of saturated tiles. Each panel uses a different backdrop \
+         filter chain, left to right: blur; blur with boosted saturation; desaturation without \
+         blur; and a fully rounded blur whose corners clip the filtered area. The blur must \
+         sample the tiles behind each panel, never the panel's own translucent fill or border, \
+         and its blurred edges must not darken or fringe.",
+        size(px(640.), px(240.)),
+        |palette, _, cx| {
+            let _palette = *palette;
+            element_view(cx, move |_, _| {
+                let colors = [
+                    0xef4444u32,
+                    0xf97316,
+                    0xeab308,
+                    0x22c55e,
+                    0x06b6d4,
+                    0x3b82f6,
+                    0x8b5cf6,
+                    0xec4899,
+                ];
+                let background =
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_wrap()
+                        .children((0..8 * 5).map(|index| {
+                            div()
+                                .w(px(80.))
+                                .h(px(48.))
+                                .bg(rgb(colors[index % colors.len()]))
+                        }));
+                let panel = |left: f32, rounded: bool| {
+                    let panel = div()
+                        .absolute()
+                        .top(px(52.))
+                        .left(px(left))
+                        .w(px(128.))
+                        .h(px(140.))
+                        .bg(rgba(0xffffff40))
+                        .border_1()
+                        .border_color(rgba(0xffffffff));
+                    if rounded {
+                        panel.rounded_full()
+                    } else {
+                        panel.rounded_lg()
+                    }
+                };
+                div()
+                    .size_full()
+                    .relative()
+                    .overflow_hidden()
+                    .child(background)
+                    .child(panel(24., false).backdrop_blur(px(12.)))
+                    .child(
+                        panel(184., false)
+                            .backdrop_blur(px(12.))
+                            .backdrop_saturate(200.),
+                    )
+                    .child(panel(344., false).backdrop_saturate(0.))
+                    .child(panel(504., true).backdrop_blur(px(20.)))
             })
         },
     )

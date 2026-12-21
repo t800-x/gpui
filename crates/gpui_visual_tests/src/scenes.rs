@@ -56,6 +56,7 @@ pub fn catalog() -> Vec<SceneSpec> {
         primitives::patterns().with_variants(SHAPES),
         primitives::shadows(),
         primitives::opacity_blend().with_variants(SHAPES),
+        primitives::backdrop_filter().with_variants(SHAPES),
         draw_order::draw_order().with_variants(SHAPES),
         primitives::content_masks().with_variants(SHAPES),
         primitives::paths().with_variants(SHAPES),

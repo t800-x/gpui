@@ -4,8 +4,8 @@ use block2::RcBlock;
 #[cfg(any(test, feature = "headless-renderer"))]
 use gpui::BgraImage;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, BackdropFilter, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, point, quad_depth, quad_depth_scale, size,
 };
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
@@ -25,9 +25,9 @@ use objc2_metal::{
     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
     MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResource,
+    MTLResourceOptions, MTLScissorRect, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "headless-renderer"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
@@ -45,6 +45,9 @@ const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitch
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+/// Maximum number of levels in the backdrop blur pyramid, including the
+/// full-resolution copy. Deeper pyramids reach wider blur radii.
+const MAX_BLUR_LEVELS: u32 = 7;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -75,6 +78,31 @@ struct InstanceBuffer {
     metal_buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
     size: usize,
 }
+
+/// Offscreen scene target and dual-Kawase pyramid used by backdrop filters.
+struct MetalFilterTextures {
+    size: Size<DevicePixels>,
+    scene_color: Retained<ProtocolObject<dyn MTLTexture>>,
+    levels: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
+}
+
+/// Uniforms shared by every backdrop filter pass.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BlurParams {
+    bounds_origin: [f32; 2],
+    bounds_size: [f32; 2],
+    content_mask_origin: [f32; 2],
+    content_mask_size: [f32; 2],
+    corner_radii: [f32; 4],
+    target_size: [f32; 2],
+    source_size: [f32; 2],
+    saturation: f32,
+    opacity: f32,
+    _padding: [u32; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<BlurParams>() == 80);
 
 // SAFETY: Each buffer has one CPU writer and returns to the mutex-protected pool only after GPU completion.
 unsafe impl Send for InstanceBuffer {}
@@ -137,6 +165,13 @@ pub struct MetalRenderer {
     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    blur_copy_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    blur_downsample_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    blur_upsample_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    blur_composite_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// Offscreen scene target and dual-Kawase pyramid, created when a scene
+    /// paints a backdrop filter.
+    filter_textures: Option<MetalFilterTextures>,
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
@@ -357,6 +392,34 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             false,
         )?;
+        let blur_copy_pipeline_state = build_blur_pipeline_state(
+            &device,
+            &library,
+            "blur_copy",
+            "blur_copy_fragment",
+            BlurBlend::Replace,
+        )?;
+        let blur_downsample_pipeline_state = build_blur_pipeline_state(
+            &device,
+            &library,
+            "blur_downsample",
+            "blur_downsample_fragment",
+            BlurBlend::Replace,
+        )?;
+        let blur_upsample_pipeline_state = build_blur_pipeline_state(
+            &device,
+            &library,
+            "blur_upsample",
+            "blur_upsample_fragment",
+            BlurBlend::Replace,
+        )?;
+        let blur_composite_pipeline_state = build_blur_pipeline_state(
+            &device,
+            &library,
+            "blur_composite",
+            "blur_composite_fragment",
+            BlurBlend::SourceOver,
+        )?;
 
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
@@ -395,6 +458,11 @@ impl MetalRenderer {
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             native_views_pipeline_state,
+            blur_copy_pipeline_state,
+            blur_downsample_pipeline_state,
+            blur_upsample_pipeline_state,
+            blur_composite_pipeline_state,
+            filter_textures: None,
             depth_write_state,
             depth_test_state,
             depth_texture: None,
@@ -737,19 +805,34 @@ impl MetalRenderer {
             .commandBuffer()
             .context("creating command buffer")?;
         let alpha = if self.opaque { 1. } else { 0. };
-        let depth_texture = self.depth_texture_matching(texture)?;
+        let clear_color = MTLClearColor {
+            red: 0.,
+            green: 0.,
+            blue: 0.,
+            alpha,
+        };
 
-        let command_encoder = new_command_encoder_for_texture(
+        // Backdrop filters sample the scene already drawn, so the scene goes to
+        // an offscreen target that is copied to the frame once every filter ran.
+        let use_offscreen = !scene.backdrop_filters.is_empty();
+        if use_offscreen {
+            self.ensure_filter_textures(viewport_size)?;
+        }
+        let scene_color = self
+            .filter_textures
+            .as_ref()
+            .map(|textures| textures.scene_color.clone());
+        let render_target = scene_color.as_deref().unwrap_or(texture);
+        let depth_texture = self.depth_texture_matching(render_target, use_offscreen)?;
+
+        let mut command_encoder = new_command_encoder_for_texture(
             &command_buffer,
-            texture,
+            render_target,
             &depth_texture,
             viewport_size,
-            MTLClearColor {
-                red: 0.,
-                green: 0.,
-                blue: 0.,
-                alpha,
-            },
+            clear_color,
+            false,
+            use_offscreen,
         )?;
         let depth_scale = quad_depth_scale(scene.quads.len());
         // SAFETY: Metal copies both values, which match every vertex shader's
@@ -767,12 +850,54 @@ impl MetalRenderer {
             );
         }
 
-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
+        // Opaque quads are normally drawn first into the depth buffer, but a
+        // backdrop filter must not see content painted after it, so filtered
+        // scenes keep every quad in paint order. The quad shader then draws
+        // opaque rectangles itself.
+        if !use_offscreen {
+            self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
+        }
         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
         for batch in scene.batches() {
+            if let PrimitiveBatch::BackdropFilters(range) = &batch {
+                command_encoder.endEncoding();
+                for filter in &scene.backdrop_filters[range.clone()] {
+                    self.encode_backdrop_filter(
+                        &command_buffer,
+                        render_target,
+                        filter,
+                        viewport_size,
+                    )?;
+                }
+                command_encoder = new_command_encoder_for_texture(
+                    &command_buffer,
+                    render_target,
+                    &depth_texture,
+                    viewport_size,
+                    clear_color,
+                    true,
+                    true,
+                )?;
+                // SAFETY: Same values and slots as the initial pass above.
+                unsafe {
+                    command_encoder.setVertexBytes_length_atIndex(
+                        ptr::NonNull::from(&viewport_size).cast(),
+                        mem::size_of_val(&viewport_size),
+                        GlobalInputIndex::ViewportSize as usize,
+                    );
+                    command_encoder.setVertexBytes_length_atIndex(
+                        ptr::NonNull::from(&depth_scale).cast(),
+                        mem::size_of_val(&depth_scale),
+                        GlobalInputIndex::DepthScale as usize,
+                    );
+                }
+                command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                continue;
+            }
+
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
@@ -796,6 +921,18 @@ impl MetalRenderer {
                 }
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
+                    // Filtered scenes skip the opaque pre-pass, so the quad pass
+                    // draws opaque rectangles itself, in paint order.
+                    let draw_opaque_quads = u32::from(use_offscreen);
+                    // SAFETY: Metal copies the value, which the quad vertex shader
+                    // reads at `GlobalInputIndex_DrawOpaqueQuads`.
+                    unsafe {
+                        command_encoder.setVertexBytes_length_atIndex(
+                            ptr::NonNull::from(&draw_opaque_quads).cast(),
+                            mem::size_of_val(&draw_opaque_quads),
+                            GlobalInputIndex::DrawOpaqueQuads as usize,
+                        );
+                    }
                     self.draw_quads(range, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::Paths(range) => {
@@ -843,21 +980,304 @@ impl MetalRenderer {
                     self.draw_native_views(range, instance_bindings, &command_encoder)
                 }
                 PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+                PrimitiveBatch::BackdropFilters(_) => {
+                    unreachable!("backdrop filters interrupt the pass above")
+                }
             }
         }
 
         command_encoder.endEncoding();
 
+        // Present the offscreen scene by copying it into the frame texture.
+        if let Some(scene_color) = scene_color {
+            self.run_metal_blur_pass(
+                &command_buffer,
+                BlurPass::Copy,
+                texture,
+                &scene_color,
+                viewport_size,
+                BlurParams {
+                    bounds_origin: [0.0; 2],
+                    bounds_size: [0.0; 2],
+                    content_mask_origin: [0.0; 2],
+                    content_mask_size: [0.0; 2],
+                    corner_radii: [0.0; 4],
+                    target_size: [
+                        i32::from(viewport_size.width) as f32,
+                        i32::from(viewport_size.height) as f32,
+                    ],
+                    source_size: [
+                        i32::from(viewport_size.width) as f32,
+                        i32::from(viewport_size.height) as f32,
+                    ],
+                    saturation: 1.0,
+                    opacity: 1.0,
+                    _padding: [0; 2],
+                },
+                None,
+            )?;
+        }
+
         Ok(command_buffer)
+    }
+
+    /// Runs the dual-Kawase pyramid and composites one backdrop filter into the
+    /// offscreen scene target.
+    fn encode_backdrop_filter(
+        &mut self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        target: &ProtocolObject<dyn MTLTexture>,
+        filter: &BackdropFilter,
+        viewport_size: Size<DevicePixels>,
+    ) -> Result<()> {
+        let full_width = target.width() as u32;
+        let full_height = target.height() as u32;
+        let full_bounds = Bounds::new(
+            point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size(
+                ScaledPixels(full_width as f32),
+                ScaledPixels(full_height as f32),
+            ),
+        );
+        let radius = filter.max_blur_radius();
+        let levels = blur_level_count(radius);
+        // The pyramid reaches roughly this far, and the composite only samples
+        // inside the element bounds, so blurring a little beyond them is enough.
+        let dilation = if radius > 0.0 {
+            radius * 4.0 + 8.0
+        } else {
+            2.0
+        };
+        // The composite is clipped to the content mask, but the blur itself must
+        // see everything painted behind, including content outside that mask.
+        let region = filter
+            .bounds
+            .dilate(ScaledPixels(dilation))
+            .intersect(&full_bounds);
+        if region.is_empty() {
+            return Ok(());
+        }
+        let Some(textures) = &self.filter_textures else {
+            return Ok(());
+        };
+        let level_textures = textures
+            .levels
+            .iter()
+            .take(levels as usize)
+            .cloned()
+            .collect::<Vec<_>>();
+        let level_sizes = (0..levels)
+            .map(|level| {
+                let scale = 1u32 << level;
+                (
+                    full_width.div_ceil(scale).max(1) as f32,
+                    full_height.div_ceil(scale).max(1) as f32,
+                )
+            })
+            .collect::<Vec<_>>();
+        let bounds_origin = [filter.bounds.origin.x.0, filter.bounds.origin.y.0];
+        let bounds_size = [filter.bounds.size.width.0, filter.bounds.size.height.0];
+        let content_mask_origin = [
+            filter.content_mask.bounds.origin.x.0,
+            filter.content_mask.bounds.origin.y.0,
+        ];
+        let content_mask_size = [
+            filter.content_mask.bounds.size.width.0,
+            filter.content_mask.bounds.size.height.0,
+        ];
+        let corner_radii = [
+            filter.corner_radii.top_left.0,
+            filter.corner_radii.top_right.0,
+            filter.corner_radii.bottom_right.0,
+            filter.corner_radii.bottom_left.0,
+        ];
+        let base_params = BlurParams {
+            bounds_origin,
+            bounds_size,
+            content_mask_origin,
+            content_mask_size,
+            corner_radii,
+            target_size: [full_width as f32, full_height as f32],
+            source_size: [full_width as f32, full_height as f32],
+            saturation: 1.0,
+            opacity: 0.0,
+            _padding: [0; 2],
+        };
+
+        // Level 0 holds an exact copy of the scene, whose composited colors are premultiplied.
+        self.run_metal_blur_pass(
+            command_buffer,
+            BlurPass::Copy,
+            &level_textures[0],
+            target,
+            viewport_size,
+            base_params,
+            blur_scissor(region, 0, full_width, full_height),
+        )?;
+
+        // Build the downsample half of the pyramid.
+        for level in 1..levels {
+            self.run_metal_blur_pass(
+                command_buffer,
+                BlurPass::Downsample,
+                &level_textures[level as usize],
+                &level_textures[level as usize - 1],
+                viewport_size,
+                BlurParams {
+                    target_size: [level_sizes[level as usize].0, level_sizes[level as usize].1],
+                    source_size: [
+                        level_sizes[level as usize - 1].0,
+                        level_sizes[level as usize - 1].1,
+                    ],
+                    ..base_params
+                },
+                blur_scissor(region, level, full_width, full_height),
+            )?;
+        }
+
+        // Walk back up, adding each level into the one above it.
+        for level in (1..levels).rev() {
+            self.run_metal_blur_pass(
+                command_buffer,
+                BlurPass::Upsample,
+                &level_textures[level as usize - 1],
+                &level_textures[level as usize],
+                viewport_size,
+                BlurParams {
+                    target_size: [
+                        level_sizes[level as usize - 1].0,
+                        level_sizes[level as usize - 1].1,
+                    ],
+                    source_size: [level_sizes[level as usize].0, level_sizes[level as usize].1],
+                    ..base_params
+                },
+                blur_scissor(region, level - 1, full_width, full_height),
+            )?;
+        }
+
+        // Composite the filtered backdrop into the scene within the rounded bounds.
+        let composite_region = filter
+            .bounds
+            .intersect(&filter.content_mask.bounds)
+            .intersect(&full_bounds);
+        self.run_metal_blur_pass(
+            command_buffer,
+            BlurPass::Composite,
+            target,
+            &level_textures[0],
+            viewport_size,
+            BlurParams {
+                saturation: filter.saturation(),
+                opacity: filter.opacity,
+                ..base_params
+            },
+            blur_scissor(composite_region, 0, full_width, full_height),
+        )
+    }
+
+    /// Records one blur pass drawing a fullscreen triangle from `source` into `target`.
+    fn run_metal_blur_pass(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        pass: BlurPass,
+        target: &ProtocolObject<dyn MTLTexture>,
+        source: &ProtocolObject<dyn MTLTexture>,
+        _viewport_size: Size<DevicePixels>,
+        params: BlurParams,
+        scissor: Option<(u32, u32, u32, u32)>,
+    ) -> Result<()> {
+        let descriptor = MTLRenderPassDescriptor::new();
+        // SAFETY: Index zero is within the render pass's color attachment array.
+        let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setTexture(Some(target));
+        attachment.setStoreAction(MTLStoreAction::Store);
+        if pass.loads_target() {
+            attachment.setLoadAction(MTLLoadAction::Load);
+        } else {
+            attachment.setLoadAction(MTLLoadAction::Clear);
+            attachment.setClearColor(MTLClearColor {
+                red: 0.,
+                green: 0.,
+                blue: 0.,
+                alpha: 0.,
+            });
+        }
+        let encoder = command_buffer
+            .renderCommandEncoderWithDescriptor(&descriptor)
+            .context("creating blur render command encoder")?;
+        encoder.setRenderPipelineState(pass.pipeline_state(self));
+        // SAFETY: The params outlive the call, the source texture is a valid binding for
+        // slot 0, and the pipeline expects exactly one triangle of three vertices.
+        unsafe {
+            encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(&params).cast(),
+                mem::size_of_val(&params),
+                0,
+            );
+            encoder.setFragmentTexture_atIndex(Some(source), 0);
+            if let Some((x, y, width, height)) = scissor {
+                encoder.setScissorRect(MTLScissorRect {
+                    x: x as usize,
+                    y: y as usize,
+                    width: width as usize,
+                    height: height as usize,
+                });
+            }
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
+        encoder.endEncoding();
+        Ok(())
+    }
+
+    /// Creates or resizes the offscreen scene target and blur pyramid.
+    fn ensure_filter_textures(&mut self, size: Size<DevicePixels>) -> Result<()> {
+        if let Some(textures) = &self.filter_textures
+            && textures.size == size
+        {
+            return Ok(());
+        }
+        let width = usize::try_from(size.width.0.max(1)).unwrap_or(1);
+        let height = usize::try_from(size.height.0.max(1)).unwrap_or(1);
+        let scene_color = new_filter_texture(&self.device, width, height, "scene_color")?;
+        let mut levels = Vec::with_capacity(MAX_BLUR_LEVELS as usize);
+        let mut level_width = width;
+        let mut level_height = height;
+        for level in 0..MAX_BLUR_LEVELS {
+            levels.push(new_filter_texture(
+                &self.device,
+                level_width,
+                level_height,
+                "blur_level",
+            )?);
+            if level + 1 < MAX_BLUR_LEVELS {
+                level_width = level_width.div_ceil(2).max(1);
+                level_height = level_height.div_ceil(2).max(1);
+            }
+        }
+        self.filter_textures = Some(MetalFilterTextures {
+            size,
+            scene_color,
+            levels,
+        });
+        Ok(())
     }
 
     fn depth_texture_matching(
         &mut self,
         target: &ProtocolObject<dyn MTLTexture>,
+        needs_store: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        // A depth buffer that later passes reload has to keep its contents, which
+        // a memoryless attachment can't do.
+        let storage_mode = if self.is_apple_gpu && !needs_store {
+            MTLStorageMode::Memoryless
+        } else {
+            MTLStorageMode::Private
+        };
         if let Some(depth_texture) = &self.depth_texture
             && depth_texture.width() == target.width()
             && depth_texture.height() == target.height()
+            && depth_texture.storageMode() == storage_mode
         {
             return Ok(depth_texture.clone());
         }
@@ -869,13 +1289,7 @@ impl MetalRenderer {
         }
         descriptor.setPixelFormat(MTLPixelFormat::Depth32Float);
         descriptor.setUsage(MTLTextureUsage::RenderTarget);
-        // The depth buffer never leaves its render pass, so Apple GPUs can keep
-        // it in tile memory without allocating any backing store.
-        descriptor.setStorageMode(if self.is_apple_gpu {
-            MTLStorageMode::Memoryless
-        } else {
-            MTLStorageMode::Private
-        });
+        descriptor.setStorageMode(storage_mode);
         let depth_texture = self
             .device
             .newTextureWithDescriptor(&descriptor)
@@ -1312,6 +1726,8 @@ fn new_command_encoder_for_texture(
     depth_texture: &ProtocolObject<dyn MTLTexture>,
     viewport_size: Size<DevicePixels>,
     clear_color: MTLClearColor,
+    load: bool,
+    store_depth: bool,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
@@ -1322,15 +1738,27 @@ fn new_command_encoder_for_texture(
     };
     color_attachment.setTexture(Some(texture));
     color_attachment.setStoreAction(MTLStoreAction::Store);
-    color_attachment.setLoadAction(MTLLoadAction::Clear);
-    color_attachment.setClearColor(clear_color);
+    if load {
+        color_attachment.setLoadAction(MTLLoadAction::Load);
+    } else {
+        color_attachment.setLoadAction(MTLLoadAction::Clear);
+        color_attachment.setClearColor(clear_color);
+    }
 
     let depth_attachment = render_pass_descriptor.depthAttachment();
     depth_attachment.setTexture(Some(depth_texture));
-    depth_attachment.setLoadAction(MTLLoadAction::Clear);
-    depth_attachment.setClearDepth(0.0);
-    // The depth buffer is only needed within this pass.
-    depth_attachment.setStoreAction(MTLStoreAction::DontCare);
+    if load {
+        depth_attachment.setLoadAction(MTLLoadAction::Load);
+    } else {
+        depth_attachment.setLoadAction(MTLLoadAction::Clear);
+        depth_attachment.setClearDepth(0.0);
+    }
+    // Depth only needs to outlive the pass unless later passes reload it.
+    depth_attachment.setStoreAction(if store_depth {
+        MTLStoreAction::Store
+    } else {
+        MTLStoreAction::DontCare
+    });
 
     let command_encoder = command_buffer
         .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
@@ -1378,6 +1806,137 @@ fn read_texture_to_image(
     } else {
         BgraImage::from_premultiplied_bgra(width, height, pixels)
     }
+}
+
+/// Which backdrop filter pipeline a pass uses.
+#[derive(Clone, Copy)]
+enum BlurPass {
+    Copy,
+    Downsample,
+    Upsample,
+    Composite,
+}
+
+impl BlurPass {
+    /// Whether the pass keeps what the target already holds outside the region it draws.
+    fn loads_target(self) -> bool {
+        matches!(self, Self::Upsample | Self::Composite)
+    }
+
+    fn pipeline_state(
+        self,
+        renderer: &MetalRenderer,
+    ) -> &Retained<ProtocolObject<dyn MTLRenderPipelineState>> {
+        match self {
+            Self::Copy => &renderer.blur_copy_pipeline_state,
+            Self::Downsample => &renderer.blur_downsample_pipeline_state,
+            Self::Upsample => &renderer.blur_upsample_pipeline_state,
+            Self::Composite => &renderer.blur_composite_pipeline_state,
+        }
+    }
+}
+
+/// Number of pyramid levels (including the full-resolution base) used to
+/// blur `radius` device pixels. Each level doubles the reach of the previous one.
+fn blur_level_count(radius: f32) -> u32 {
+    if radius <= 0.0 {
+        return 1;
+    }
+    ((radius.max(1.0).log2().ceil() as u32) + 1).clamp(1, MAX_BLUR_LEVELS)
+}
+
+/// Clips a full-resolution blur region to the pixels a pass at `level` touches,
+/// rounded outward with a margin for the filter kernel.
+fn blur_scissor(
+    region: Bounds<ScaledPixels>,
+    level: u32,
+    full_width: u32,
+    full_height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let scale = 1.0 / (1u32 << level) as f32;
+    let level_width = full_width.div_ceil(1u32 << level).max(1) as i64;
+    let level_height = full_height.div_ceil(1u32 << level).max(1) as i64;
+    let margin = 2i64;
+    let min_x = ((region.origin.x.0 * scale).floor() as i64 - margin).clamp(0, level_width);
+    let min_y = ((region.origin.y.0 * scale).floor() as i64 - margin).clamp(0, level_height);
+    let max_x = (((region.origin.x.0 + region.size.width.0) * scale).ceil() as i64 + margin)
+        .clamp(0, level_width);
+    let max_y = (((region.origin.y.0 + region.size.height.0) * scale).ceil() as i64 + margin)
+        .clamp(0, level_height);
+    if max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    Some((
+        min_x as u32,
+        min_y as u32,
+        (max_x - min_x) as u32,
+        (max_y - min_y) as u32,
+    ))
+}
+
+fn new_filter_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    width: usize,
+    height: usize,
+    label: &str,
+) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let descriptor = MTLTextureDescriptor::new();
+    // SAFETY: The dimensions are positive and this descriptor creates a 2D texture.
+    unsafe {
+        descriptor.setWidth(width);
+        descriptor.setHeight(height);
+    }
+    descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+    descriptor.setStorageMode(MTLStorageMode::Private);
+    device
+        .newTextureWithDescriptor(&descriptor)
+        .with_context(|| format!("allocating {label}"))
+}
+
+/// How a blur pass combines with its target.
+#[derive(Clone, Copy)]
+enum BlurBlend {
+    Replace,
+    SourceOver,
+}
+
+fn build_blur_pipeline_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+    label: &str,
+    fragment_fn_name: &str,
+    blend: BlurBlend,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let vertex_fn = library
+        .newFunctionWithName(&NSString::from_str("blur_vertex"))
+        .with_context(|| format!("locating vertex function for {label}"))?;
+    let fragment_fn = library
+        .newFunctionWithName(&NSString::from_str(fragment_fn_name))
+        .with_context(|| format!("locating fragment function {fragment_fn_name}"))?;
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setLabel(Some(&NSString::from_str(label)));
+    descriptor.setVertexFunction(Some(vertex_fn.as_ref()));
+    descriptor.setFragmentFunction(Some(fragment_fn.as_ref()));
+    // SAFETY: Index zero is within the pipeline's color attachment array.
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    match blend {
+        BlurBlend::Replace => color_attachment.setBlendingEnabled(false),
+        BlurBlend::SourceOver => {
+            // The composite outputs premultiplied color.
+            color_attachment.setBlendingEnabled(true);
+            color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+            color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+            color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::One);
+            color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+            color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        }
+    }
+    device
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
+        .with_context(|| format!("creating {label} render pipeline"))
 }
 
 fn build_pipeline_state(
@@ -1620,6 +2179,7 @@ impl InstanceBufferWriter {
 enum GlobalInputIndex {
     ViewportSize = 0,
     DepthScale = 1,
+    DrawOpaqueQuads = 4,
 }
 
 #[repr(C)]

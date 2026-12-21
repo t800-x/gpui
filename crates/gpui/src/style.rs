@@ -9,8 +9,8 @@ use crate::{
     AbsoluteLength, Background, BorderStyle, Bounds, ContentMask, Corners, CornersRefinement,
     CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font, FontFallbacks,
     FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels, Point,
-    PointRefinement, Rgba, SharedString, Size, SizeRefinement, StrikethroughStyle, TextAlign,
-    TextRun, UnderlineStyle, black, phi, point, px, rems, size,
+    PointRefinement, Rgba, ScaledPixels, SharedString, Size, SizeRefinement, StrikethroughStyle,
+    TextAlign, TextRun, UnderlineStyle, black, phi, point, px, rems, size,
 };
 use gpui_util::canonical_float_bits;
 use refineable::Refineable;
@@ -290,6 +290,9 @@ pub struct Style {
     /// Box shadow of the element
     pub box_shadow: Vec<BoxShadow>,
 
+    /// Filters applied to the content rendered behind this element (CSS `backdrop-filter`).
+    pub backdrop_filter: Vec<Filter>,
+
     /// The text style of this element
     #[refineable]
     pub text: TextStyleRefinement,
@@ -385,7 +388,55 @@ impl BoxShadow {
     }
 }
 
-/// How to handle whitespace in text
+/// A graphical filter applied to the content rendered behind an element
+/// (via [`crate::Styled::backdrop_filter`], like CSS `backdrop-filter`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum Filter {
+    /// A blur with the given radius, in logical pixels. Maps to CSS `blur(<px>)`.
+    Blur(Pixels),
+    /// Adjusts color saturation, as a percentage. Maps to CSS `saturate(<percent>%)`:
+    /// `100` leaves colors unchanged, `0` is grayscale, and values above `100`
+    /// boost saturation.
+    Saturate(f32),
+}
+
+impl Filter {
+    /// Whether this filter has no visible effect, so painting can skip it entirely.
+    ///
+    /// Each variant defines its own no-op case. A filter that returns `true` is dropped
+    /// before it reaches the renderer.
+    pub fn is_identity(&self) -> bool {
+        match self {
+            Filter::Blur(radius) => *radius <= Pixels::ZERO,
+            Filter::Saturate(percent) => (*percent - 100.0).abs() < f32::EPSILON,
+        }
+    }
+
+    /// Lower this logical-pixel filter into its scene-space ([`ScaledFilter`]) form for the
+    /// renderer, scaling any pixel magnitudes by `factor` (the window scale factor).
+    pub fn scale(&self, factor: f32) -> ScaledFilter {
+        match self {
+            Filter::Blur(radius) => ScaledFilter::Blur(radius.scale(factor)),
+            Filter::Saturate(percent) => ScaledFilter::Saturate(*percent),
+        }
+    }
+}
+
+/// The scene-space (device-pixel) form of a [`Filter`], carried on the scene primitives that the
+/// renderers consume. Produced by [`Filter::scale`]; pixel magnitudes are in [`ScaledPixels`].
+///
+/// The scene stores filters separately so their magnitudes stay in device pixels alongside the
+/// other scene primitives. Matches are exhaustive: adding a filter variant requires handling it
+/// in the scene conversion and renderer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScaledFilter {
+    /// A blur with the given radius, in scaled (device) pixels.
+    Blur(ScaledPixels),
+    /// A saturation adjustment as a percentage, where `100` is unchanged.
+    Saturate(f32),
+}
+
+/// How text handles whitespace and line wrapping.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum WhiteSpace {
     /// Normal line wrapping when text overflows the width of the element
@@ -723,6 +774,7 @@ impl Default for Style {
             border_style: BorderStyle::default(),
             corner_radii: Corners::default(),
             box_shadow: Default::default(),
+            backdrop_filter: Default::default(),
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,
@@ -1416,6 +1468,25 @@ mod tests {
                     }
                 )
             ]
+        );
+    }
+
+    #[test]
+    fn filters_drop_identities_and_scale_only_lengths() {
+        assert!(Filter::Blur(px(0.)).is_identity());
+        assert!(Filter::Blur(px(-1.)).is_identity());
+        assert!(!Filter::Blur(px(2.)).is_identity());
+        assert!(Filter::Saturate(100.).is_identity());
+        assert!(!Filter::Saturate(0.).is_identity());
+
+        assert_eq!(
+            Filter::Blur(px(3.)).scale(2.),
+            ScaledFilter::Blur(ScaledPixels(6.))
+        );
+        // Saturation is a percentage, not a length, so scaling leaves it alone.
+        assert_eq!(
+            Filter::Saturate(150.).scale(2.),
+            ScaledFilter::Saturate(150.)
         );
     }
 

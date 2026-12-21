@@ -5,7 +5,10 @@ cbuffer GlobalParams: register(b0) {
     float subpixel_enhanced_contrast;
     uint is_bgr;
     float depth_scale;
-    uint2 global_pad;
+    // Whether the opaque pre-pass is skipped, so the quad shader draws opaque
+    // rectangles itself (in paint order, for backdrop filters).
+    uint draw_opaque_quads;
+    uint global_pad;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -516,7 +519,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     uint quad_id = batch_start_index + instance_id;
     Quad quad = quads[quad_id];
 
-    if (is_opaque_rectangle(quad)) {
+    if (is_opaque_rectangle(quad) && draw_opaque_quads == 0u) {
         QuadFragmentInput culled = (QuadFragmentInput)0;
         culled.position = CULLED_POSITION;
         return culled;
@@ -1424,4 +1427,127 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
+}
+
+// --- backdrop filter passes --- //
+//
+// A dual-Kawase blur pyramid plus the final composite. Every intermediate
+// texture stores premultiplied alpha, so filtering transparent edges never
+// darkens or fringes them, and the composite blends with source-over.
+
+struct BlurParams {
+    float2 bounds_origin;
+    float2 bounds_size;
+    float2 content_mask_origin;
+    float2 content_mask_size;
+    float4 corner_radii;
+    float2 target_size;
+    float2 source_size;
+    float saturation;
+    float opacity;
+    uint2 padding;
+};
+
+cbuffer BlurConstantParams: register(b2) {
+    BlurParams blur_params;
+};
+
+Texture2D<float4> t_blur_source: register(t4);
+SamplerState s_blur_source: register(s4);
+
+struct BlurFragmentInput {
+    float4 position: SV_Position;
+};
+
+BlurFragmentInput blur_fullscreen_vertex(uint vertex_id: SV_VertexID) {
+    float2 unit = float2(float((vertex_id << 1u) & 2u), float(vertex_id & 2u));
+    BlurFragmentInput output;
+    output.position = float4(unit * 2.0 - 1.0, 0.0, 1.0);
+    return output;
+}
+
+// 5-tap box downsample with bilinear taps: the standard dual-Kawase downsample.
+float4 kawase_downsample(float2 uv) {
+    float2 texel = 0.5 / blur_params.source_size;
+    float4 sum = t_blur_source.Sample(s_blur_source, uv) * 4.0;
+    sum += t_blur_source.Sample(s_blur_source, uv - texel);
+    sum += t_blur_source.Sample(s_blur_source, uv + texel);
+    sum += t_blur_source.Sample(s_blur_source, uv + float2(texel.x, -texel.y));
+    sum += t_blur_source.Sample(s_blur_source, uv + float2(-texel.x, texel.y));
+    return sum / 8.0;
+}
+
+// 9-tap tent upsample, spreading each level back over the finer one.
+float4 kawase_upsample(float2 uv) {
+    float2 texel = 1.0 / blur_params.source_size;
+    float4 sum = t_blur_source.Sample(s_blur_source, uv) * 4.0;
+    sum += t_blur_source.Sample(s_blur_source, uv + float2(-texel.x, 0.0)) * 2.0;
+    sum += t_blur_source.Sample(s_blur_source, uv + float2(texel.x, 0.0)) * 2.0;
+    sum += t_blur_source.Sample(s_blur_source, uv + float2(0.0, -texel.y)) * 2.0;
+    sum += t_blur_source.Sample(s_blur_source, uv + float2(0.0, texel.y)) * 2.0;
+    sum += t_blur_source.Sample(s_blur_source, uv + float2(-texel.x, -texel.y));
+    sum += t_blur_source.Sample(s_blur_source, uv + float2(texel.x, -texel.y));
+    sum += t_blur_source.Sample(s_blur_source, uv + float2(-texel.x, texel.y));
+    sum += t_blur_source.Sample(s_blur_source, uv + float2(texel.x, texel.y));
+    return sum / 16.0;
+}
+
+float blur_content_mask_coverage(float2 the_point, float2 origin, float2 size) {
+    float2 from_min = the_point - origin;
+    float2 from_max = origin + size - the_point;
+    float2 inside = min(from_min, from_max);
+    return saturate(min(inside.x, inside.y) + 0.5);
+}
+
+BlurFragmentInput blur_copy_vertex(uint vertex_id: SV_VertexID) {
+    return blur_fullscreen_vertex(vertex_id);
+}
+
+float4 blur_copy_fragment(BlurFragmentInput input): SV_Target {
+    float2 uv = input.position.xy / blur_params.target_size;
+    return t_blur_source.Sample(s_blur_source, uv);
+}
+
+BlurFragmentInput blur_downsample_vertex(uint vertex_id: SV_VertexID) {
+    return blur_fullscreen_vertex(vertex_id);
+}
+
+float4 blur_downsample_fragment(BlurFragmentInput input): SV_Target {
+    float2 uv = input.position.xy / blur_params.target_size;
+    return kawase_downsample(uv);
+}
+
+BlurFragmentInput blur_upsample_vertex(uint vertex_id: SV_VertexID) {
+    return blur_fullscreen_vertex(vertex_id);
+}
+
+float4 blur_upsample_fragment(BlurFragmentInput input): SV_Target {
+    float2 uv = input.position.xy / blur_params.target_size;
+    return kawase_upsample(uv);
+}
+
+BlurFragmentInput blur_composite_vertex(uint vertex_id: SV_VertexID) {
+    return blur_fullscreen_vertex(vertex_id);
+}
+
+float4 blur_composite_fragment(BlurFragmentInput input): SV_Target {
+    float2 the_point = input.position.xy;
+    float2 uv = the_point / blur_params.target_size;
+    float4 color = t_blur_source.Sample(s_blur_source, uv);
+
+    // Filter in premultiplied space: unpremultiply to adjust color, then re-premultiply.
+    float alpha = max(color.a, 0.00001);
+    float3 rgb = color.rgb / alpha;
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    rgb = lerp(float3(luma, luma, luma), rgb, max(blur_params.saturation, 0.0));
+    color = float4(rgb * color.a, color.a);
+
+    Bounds bounds = { blur_params.bounds_origin, blur_params.bounds_size };
+    Corners corners = { blur_params.corner_radii.x, blur_params.corner_radii.y,
+                        blur_params.corner_radii.z, blur_params.corner_radii.w };
+    float coverage = saturate(0.5 - quad_sdf(the_point, bounds, corners)) *
+                     blur_content_mask_coverage(the_point, blur_params.content_mask_origin,
+                                                blur_params.content_mask_size);
+    // Premultiplied source-over: the blend adds this over the scene.
+    return color * coverage * blur_params.opacity;
 }

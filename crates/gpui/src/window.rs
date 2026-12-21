@@ -31,19 +31,20 @@ use crate::{
     Action, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Asset,
     AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds,
     BoxShadow, Capslock, ContentMask, Context, Corners, CursorHideMode, CursorStyle, Decorations,
-    DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent, FocusHandle,
-    FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla, InputHandler,
-    InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, LayoutId,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
-    ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels,
-    Scene, Shadow, SharedString, Size, SpriteAnimationId, StrikethroughStyle, Style,
-    SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter, FileDropEvent, Filter,
+    FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs, HitboxId, Hsla,
+    InputHandler, InputPreference, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
+    Keystroke, LayoutId, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId, PaintedPath, Path, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems, Render, RenderGlyphParams,
+    RenderImage, RenderSvgParams, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
+    SUBPIXEL_VARIANTS_Y, ScaledFilter, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, Task,
+    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+    TextStyleRefinement, ThermalState, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowInsets,
+    WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -51,7 +52,7 @@ use crate::{
     point,
     prelude::*,
     px, rems,
-    scene::SpriteAnimation,
+    scene::{BackdropFilter, SpriteAnimation},
     size,
     svg_renderer::SvgContent,
     text_system::LineLayoutIndex,
@@ -5323,6 +5324,45 @@ impl Window {
             border_style: quad.border_style,
         };
         self.insert_quad(quad);
+    }
+
+    /// Paint a backdrop filter into the scene at the current z-index. The renderer filters the
+    /// content already painted behind `bounds` and composites the result into the rounded
+    /// rectangle described by `bounds` and `corner_radii` — the CSS `backdrop-filter` effect
+    /// (frosted glass). Typically the element then paints a translucent background quad on top
+    /// so its color tints the blurred backdrop.
+    ///
+    /// Does nothing when `filters` produce no visible effect.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_backdrop_filter(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        filters: &[Filter],
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        let scale_factor = self.scale_factor();
+        let filters: SmallVec<[ScaledFilter; 4]> = filters
+            .iter()
+            .filter(|filter| !filter.is_identity())
+            .map(|filter| filter.scale(scale_factor))
+            .collect();
+        if filters.is_empty() {
+            return;
+        }
+
+        let snapped_bounds = self.snap_bounds(bounds);
+        let corner_radii = self.snap_corner_radii(corner_radii, bounds.size, snapped_bounds.size);
+        self.rendered_frame.insert_primitive(BackdropFilter {
+            order: 0,
+            bounds: snapped_bounds,
+            content_mask: self.snapped_content_mask(),
+            corner_radii,
+            filters,
+            opacity: self.element_opacity(),
+        });
     }
 
     fn insert_quad(&mut self, quad: Quad) {
@@ -11872,6 +11912,50 @@ mod tests {
                 assert_eq!(quad.corner_radii, expected);
             }
         });
+    }
+
+    #[gpui::test]
+    fn backdrop_filter_paints_above_earlier_content_and_below_its_background(
+        cx: &mut TestAppContext,
+    ) {
+        struct BackdropView;
+
+        impl Render for BackdropView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .bg(crate::red())
+                    .backdrop_blur(px(6.))
+                    .backdrop_saturate(150.)
+            }
+        }
+
+        let window = cx.add_window(|_, _| BackdropView);
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        cx.update_window(window.into(), |_, window, _| {
+            let scale_factor = window.scale_factor();
+            let scene = window.flatten_painted_scene();
+            assert_eq!(scene.backdrop_filters.len(), 1);
+            let filter = &scene.backdrop_filters[0];
+            assert_eq!(filter.opacity, 1.0);
+            assert!(matches!(
+                filter.filters.as_slice(),
+                [
+                    crate::ScaledFilter::Blur(radius),
+                    crate::ScaledFilter::Saturate(percent)
+                ] if radius.0 == 6.0 * scale_factor && *percent == 150.0
+            ));
+            // The element's own background is painted after the filter, so it
+            // can never be part of the blurred backdrop.
+            let background = scene
+                .quads
+                .iter()
+                .find(|quad| quad.background.as_solid() == Some(crate::red()))
+                .expect("the element background was painted");
+            assert!(background.order > filter.order);
+        })
+        .unwrap();
     }
 
     pub(super) struct PaintTestView(pub(super) Rc<dyn Fn(&mut Window)>);

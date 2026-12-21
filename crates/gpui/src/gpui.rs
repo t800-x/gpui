@@ -293,10 +293,10 @@ pub use profiler::{
 };
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 pub use scene::{
-    BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
-    PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,
-    PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline, quad_depth,
-    quad_depth_scale,
+    BackdropFilter, BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId,
+    PaddedBool32, PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite,
+    Primitive, PrimitiveBatch, Quad, Scene, Shadow, SpriteAnimationId, SubpixelSprite, Underline,
+    quad_depth, quad_depth_scale,
 };
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use seeds::calculate_seeds;
@@ -306,10 +306,10 @@ pub use spring::{
     SpringTarget, sampled_easing,
 };
 pub use style::{
-    AlignContent, AlignItems, AlignSelf, BoxShadow, Display, Fill, FlexDirection, FlexWrap,
+    AlignContent, AlignItems, AlignSelf, BoxShadow, Display, Fill, Filter, FlexDirection, FlexWrap,
     GridTemplate, GridTemplateMinSize, GridTemplateRefinement, HighlightStyle, JustifyContent,
-    JustifyItems, JustifySelf, ObjectFit, Overflow, Position, Style, StyleRefinement, TextOverflow,
-    TextStyle, TextStyleRefinement, Visibility, WhiteSpace, combine_highlights,
+    JustifyItems, JustifySelf, ObjectFit, Overflow, Position, ScaledFilter, Style, StyleRefinement,
+    TextOverflow, TextStyle, TextStyleRefinement, Visibility, WhiteSpace, combine_highlights,
 };
 pub use styled::Styled;
 #[cfg(all(any(feature = "inspector", debug_assertions), not(rust_analyzer)))]
